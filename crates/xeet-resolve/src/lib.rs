@@ -90,6 +90,7 @@ pub mod fetch;
 pub mod image;
 pub mod media;
 pub mod post;
+mod preview;
 pub mod urlsafety;
 
 use std::cell::RefCell;
@@ -615,6 +616,7 @@ struct PagePost {
     html: String,
     app_version: Option<String>,
     pinned: bool,
+    is_preview: bool,
 }
 
 /// Fetches `https://x.com/i/status/<id>` and turns its payload into a post.
@@ -633,7 +635,13 @@ where
     C: Cache,
     K: Clock,
 {
-    let canonical = canonical_url(id);
+    let not_found = || Error::Unresolved {
+        code: "not_found",
+        message: format!(
+            "the page for post {id} has no payload for it \
+             (deleted, protected, or not server-rendered)"
+        ),
+    };
     // `/i/status/<id>` answers 307 to `/<handle>/status/<id>` (and a logged-out
     // visitor can be sent to `mobile.x.com` first). A browser follows those, and
     // so does the crawler — through the same address guard, on every hop.
@@ -641,51 +649,56 @@ where
     // When the link already names the handle, ask for that page directly: it
     // saves the 307's round trip (~200 ms). If it does not answer 2xx (a renamed
     // account, say), the canonical form is fetched exactly as before.
-    let fetch_page = |url: String| async move {
-        fetch_following(
+    let fetch_page = |url: String, agent: &'static str| async move {
+        let page = fetch_following(
             ctx,
             &url,
-            PAGE_USER_AGENT,
+            agent,
             ctx.opts.html_bytes,
             "text/html,application/xhtml+xml",
         )
-        .await
-        .map(|page| (url, page))
+        .await?;
+        match page.status {
+            200..=299 => Ok((url, page.text())),
+            404 if agent == CRAWLER_USER_AGENT => Err(not_found()),
+            status => Err(Error::Unresolved {
+                code: "http_status",
+                message: format!("{url} answered {status}"),
+            }),
+        }
     };
-    let direct = match handle {
-        Some(handle) => match fetch_page(format!("https://x.com/{handle}/status/{id}")).await {
-            Ok((url, page)) if (200..300).contains(&page.status) => Some((url, page)),
-            _ => None,
-        },
-        None => None,
+    let url = match handle {
+        Some(handle) => format!("https://x.com/{handle}/status/{id}"),
+        None => canonical_url(id),
     };
-    let (url, page) = match direct {
-        Some(found) => found,
-        None => fetch_page(canonical).await?,
+    let (url, mut html) = match fetch_page(url, PAGE_USER_AGENT).await {
+        Err(_) if handle.is_some() => fetch_page(canonical_url(id), PAGE_USER_AGENT).await?,
+        result => result?,
     };
-    if !(200..300).contains(&page.status) {
-        return Err(Error::Unresolved {
-            code: "http_status",
-            message: format!("{url} answered {}", page.status),
-        });
+    let mut tweet = post::extract_payloads(&html)
+        .into_iter()
+        .find(|tweet| tweet["rest_id"] == id);
+    // X can send browsers an empty app shell while still serving the post's
+    // public link preview to the same crawler we use for cards.
+    let is_preview = tweet.is_none() && html.contains(r#""isSsrDisabled":true"#);
+    if is_preview {
+        (_, html) = fetch_page(url, CRAWLER_USER_AGENT).await?;
+        tweet = preview::payload(&html, id);
     }
-    let html = page.text();
-    let payloads = post::extract_payloads(&html);
-    let Some(tweet) = payloads
-        .iter()
-        .find(|tweet| tweet.get("rest_id").and_then(serde_json::Value::as_str) == Some(id))
-        .cloned()
-    else {
-        return Err(Error::Unresolved {
-            code: "not_found",
-            message: format!(
-                "the page for post {id} has no payload for it (deleted, protected, or not server-rendered)"
-            ),
-        });
-    };
+    let tweet = tweet.ok_or_else(not_found)?;
     let app_version = post::app_version(&html);
     let now = ctx.now_iso();
-    let post = post::payload_to_post_with(&tweet, now.as_deref(), app_version.as_deref(), budget);
+    let mut post =
+        post::payload_to_post_with(&tweet, now.as_deref(), app_version.as_deref(), budget);
+    if is_preview {
+        // The preview has no entity list. Its description has already dropped
+        // the attachment URL, so any t.co left is a link the author wrote.
+        for entity in xeet_text::parse(&post.text).entities {
+            if entity.text.starts_with("https://t.co/") {
+                post.links.entry(entity.text).or_default();
+            }
+        }
+    }
     let pinned = post::pinned_ids(&html).iter().any(|pinned| pinned == id);
     Ok(PagePost {
         tweet,
@@ -693,6 +706,7 @@ where
         html,
         app_version,
         pinned,
+        is_preview,
     })
 }
 
@@ -713,6 +727,7 @@ where
         html,
         app_version,
         pinned,
+        is_preview,
     } = post_from_page(
         ctx,
         id,
@@ -736,6 +751,9 @@ where
         },
         warnings: Vec::new(),
     };
+    if is_preview {
+        resolved.warnings.push(preview::warning(id));
+    }
     if ctx.opts.media {
         // The post, its quote and the quote's own quote, as one wave: their
         // images are independent, and the order keeps the roles deterministic.
@@ -820,8 +838,14 @@ where
     let budget = ctx.opts.limits.max_quote_depth.saturating_sub(1);
     match post_from_page(ctx, &id, handle.as_deref(), budget).await {
         Ok(PagePost {
-            tweet, mut post, ..
+            tweet,
+            mut post,
+            is_preview,
+            ..
         }) => {
+            if is_preview {
+                resolved.warnings.push(preview::warning(&id));
+            }
             // Two levels: the fetched post already carries its own quote (it came
             // through `payload_to_post`, which stops at `QUOTE_DEPTH`), so it is
             // kept rather than cleared — that is `post.quote.quote`. Its own

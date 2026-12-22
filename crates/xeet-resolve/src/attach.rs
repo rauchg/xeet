@@ -336,6 +336,13 @@ async fn attach_status_media<F, L, C, K>(
             return;
         }
     };
+    if page.is_preview {
+        resolved.warnings.push(preview::warning(id));
+        // A preview only names the first item. Don't substitute it for another slide.
+        if index != 0 {
+            return;
+        }
+    }
     let Some((media, entry)) = media_from_payload(&page.tweet, index) else {
         resolved.warnings.push(format!(
             "{written}: that post has no media at position {}",

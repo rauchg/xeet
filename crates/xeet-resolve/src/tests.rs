@@ -48,6 +48,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 #[derive(Default)]
 struct Recorder {
     routes: BTreeMap<String, Response>,
+    crawler_routes: BTreeMap<String, Response>,
     requests: Mutex<Vec<Request>>,
 }
 
@@ -126,8 +127,14 @@ impl Recorder {
 impl Fetch for Recorder {
     async fn fetch(&self, request: Request) -> Result<Response, FetchError> {
         self.requests.lock().unwrap().push(request.clone());
-        self.routes
+        let crawler = request
+            .headers
+            .iter()
+            .any(|(k, v)| k == "user-agent" && v == CRAWLER_USER_AGENT);
+        self.crawler_routes
             .get(&request.url)
+            .filter(|_| crawler)
+            .or_else(|| self.routes.get(&request.url))
             .cloned()
             .map(|mut response| {
                 if response.body.len() > request.max_bytes {
@@ -552,15 +559,22 @@ fn json_posts_are_validated_and_filled() {
 // An X post URL
 // ---------------------------------------------------------------------------
 
+const SSR_DISABLED: &str = r#"<script>window.__INITIAL_DATA__={"isSsrDisabled":true}</script>"#;
+
 #[test]
 fn an_x_post_url_becomes_a_post_with_its_poster() {
-    let host = recording_host();
+    // A matching payload wins even when the page marks SSR disabled.
+    let page = format!("{SSR_DISABLED}{}", post_page(POST_ID));
+    let host = recording_host().html(POST_URL, &page);
     let mut opts = Options::default();
     opts.media = true;
     opts.width = 600.0;
     opts.dpr = 3.0;
     let resolved = block_on(run(POST_URL, opts, &host)).unwrap();
 
+    let urls = host.requested_urls();
+    assert_eq!(urls.iter().filter(|url| *url == POST_URL).count(), 1);
+    assert!(resolved.warnings.is_empty());
     assert_eq!(resolved.post.text, "A video post");
     assert_eq!(resolved.post.author.handle, "NASA");
     assert_eq!(
@@ -604,20 +618,122 @@ fn an_x_post_url_becomes_a_post_with_its_poster() {
     assert!(resolved.media.contains_key(BADGE));
 }
 
+fn preview_page(head: &str) -> String {
+    format!(
+        r#"<script>$_TSR.router=($R=>$R[0]={{metadata:$R[8]={{
+        authorAvatarUrl:"{AVATAR_BASE}",authorDescription:$R[9]={{plainText:"bio,authorName:\"wrong\""}},
+        authorName:"NASA",status:"available",
+        headMetadata:$R[21]={{canonicalUrl:"https://x.com/NASA/status/{POST_ID}",
+        publishedTime:"2026-11-08T10:00:00.000Z",replyCount:10,{head}}}}}}})($R["tsr"])</script>"#
+    )
+}
+
+fn preview_host(head: &str) -> Recorder {
+    Recorder {
+        crawler_routes: Recorder::new().html(POST_URL, &preview_page(head)).routes,
+        ..recording_host().html(POST_URL, SSR_DISABLED)
+    }
+}
+
+#[test]
+fn an_ssr_disabled_page_falls_back_to_the_public_preview() {
+    let host = preview_host(&format!(
+        r#"bodyText:"A video https://t.co/poster",description:"A \"video\"\n🚀",
+        image:$R[24]={{height:2160,isContent:!0,url:"{POSTER_BASE}",width:3840}}"#
+    ));
+    let mut opts = Options::default();
+    opts.media = true;
+    let resolved = block_on(run(POST_URL, opts, &host)).unwrap();
+    let post = resolved.post;
+    assert_eq!(post.text, "A \"video\"\n🚀");
+    assert_eq!(post.author.name, "NASA");
+    assert!(post.author.avatar.is_some());
+    assert_eq!(post.created_at.unwrap(), "2026-11-08T10:00:00.000Z");
+    assert_eq!(post.counts.unwrap().replies, 10);
+    assert_eq!(post.media[0].kind, xeet_core::model::MediaKind::Video);
+    assert!(post.media[0].data.is_some());
+    assert!(resolved.warnings.iter().any(|w| w.contains("preview")));
+}
+
+#[test]
+fn a_preview_keeps_the_article_card_separate_from_post_media() {
+    let host = preview_host(
+        r#"description:"Read this:\nhttps://t.co/jO01BMGwXr",
+        image:$R[26]={isContent:!0,url:"https://pbs.twimg.com/card_img/1/picture",width:600,height:400}"#,
+    );
+    let result = block_on(run(POST_URL, Options::default(), &host)).unwrap();
+    let post = result.post;
+    assert!(post.media.is_empty());
+    assert_eq!(post.links[TCO].card.as_deref(), Some("summary_large_image"));
+}
+
+#[test]
+fn a_photo_only_preview_cannot_supply_a_second_slide() {
+    let host = preview_host(
+        r#"description:"",image:$R[24]={isContent:!0,url:"https://pbs.twimg.com/media/photo.jpg",
+        width:1536,height:2048}"#,
+    );
+    let result = block_on(run(POST_URL, Options::default(), &host)).unwrap();
+    assert_eq!(result.post.media.len(), 1);
+    let draft = format!("Look: {POST_URL}/photo/2");
+    let resolved = block_on(run(&draft, Options::default(), &host)).unwrap();
+    assert!(resolved.post.media.is_empty());
+}
+
+#[test]
+fn a_preview_must_be_available_and_match_the_requested_id() {
+    let page = preview_page(r#"description:"hello""#);
+    assert!(preview::payload(&page.replace("/status/", "/status/1"), POST_ID).is_none());
+    assert!(preview::payload(&page.replace("available", "unavailable"), POST_ID).is_none());
+    assert!(preview::payload(&page.replace("}}}", ""), POST_ID).is_none());
+}
+
+#[test]
+fn a_preview_text_can_contain_a_less_than_sign() {
+    // The second backslash sequence is literal text the author typed.
+    let page = preview_page(r#"description:"I \x3C3 \\x3C""#)
+        .replace(r#"authorName:"NASA""#, r#"authorName:"a \x3C b""#);
+    let tweet = preview::payload(&page, POST_ID).unwrap();
+    let post = post::payload_to_post(&tweet, None, None);
+    assert_eq!(post.author.name, "a < b");
+    assert_eq!(post.text, r"I <3 \x3C");
+}
+
+#[test]
+fn a_quoted_preview_keeps_the_link_its_author_wrote() {
+    let host = preview_host(
+        r#"description:"Read this: https://t.co/jO01BMGwXr",
+        image:$R[24]={isContent:!0,url:"https://pbs.twimg.com/media/photo.jpg",width:1536,height:2048}"#,
+    );
+    let draft = format!("Look: {POST_URL}");
+    let resolved = block_on(run(&draft, Options::default(), &host)).unwrap();
+    let quote = resolved.post.quote.unwrap();
+    assert_eq!(quote.media.len(), 1);
+    // Without an entry, the renderer hides the link as the photo's own t.co.
+    assert!(quote.links.contains_key(TCO));
+}
+
+#[test]
+fn only_a_missing_preview_returns_not_found() {
+    let mut host = preview_host(r#"description:"hello""#);
+    for (status, code) in [(404, "not_found"), (429, "http_status")] {
+        host.crawler_routes.get_mut(POST_URL).unwrap().status = status;
+        let error = block_on(run(POST_URL, Options::default(), &host)).unwrap_err();
+        assert_eq!(error.code(), code);
+    }
+}
+
 #[test]
 fn a_404_page_is_an_error_and_a_missing_payload_is_not_found() {
-    let host = Recorder::new().robots("https://x.com", "").html(
-        "https://x.com/i/status/2",
-        "<html><body>no payload here</body></html>",
-    );
-    let error = block_on(run(
-        "https://x.com/someone/status/2",
-        Options::default(),
-        &host,
-    ))
-    .unwrap_err();
+    let direct = "https://x.com/someone/status/2";
+    let canonical = "https://x.com/i/status/2";
+    let host = Recorder::new()
+        .on(direct, 404, &[], "")
+        .html(canonical, "<html><body>no payload here</body></html>");
+    let error = block_on(run(direct, Options::default(), &host)).unwrap_err();
     assert_eq!(error.code(), "not_found");
     assert_eq!(error.status(), 404);
+    assert_eq!(host.requested_urls(), [direct, canonical]);
 }
 
 #[test]

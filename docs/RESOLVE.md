@@ -85,6 +85,12 @@ the reference:
 | Variant table (`small` 680 / `medium` 1200 / `large` 2048) by slot × dpr, avatars `_normal`/`_x96`/`_reasonably_small`, video/GIF posters as `Media::data`, never the original | `docs/MEDIA.md` |
 | A post page's embedded payloads are the source (no API, no session); `longPostBody`, `appVersion`, `reposts = retweets + quotes`, reply-ness, `Pin` | `docs/E2E.md`, `tools/ship/corpus-post.mjs` |
 
+When X sends `isSsrDisabled: true` and no matching post, the resolver retries
+the same URL as `Twitterbot/1.0`. The public preview includes the full text,
+author, timestamp, reply count and at most one photo or video poster. It omits
+polls, quoted posts, other slides and most counts. `Resolved.warnings` flags
+these previews. The renderer derives the long-post cut from the text.
+
 Two rules the library adds, with the evidence that motivated them:
 
 - **A trailing status URL in a draft is a quote — unless it names a media item.**
