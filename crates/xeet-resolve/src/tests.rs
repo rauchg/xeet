@@ -88,6 +88,23 @@ impl Recorder {
         )
     }
 
+    fn json(self, url: &str, body: &serde_json::Value) -> Recorder {
+        self.on(
+            url,
+            200,
+            &[("content-type", "application/json; charset=utf-8")],
+            serde_json::to_vec(body).unwrap(),
+        )
+    }
+
+    fn api_tweet(self, id: &str, body: serde_json::Value) -> Recorder {
+        self.json(&post::api_tweet_url(id), &body)
+    }
+
+    fn api_tweets(self, ids: &[&str], body: serde_json::Value) -> Recorder {
+        self.json(&post::api_tweets_url(ids), &body)
+    }
+
     fn redirect(self, url: &str, status: u16, location: &str) -> Recorder {
         self.on(url, status, &[("location", location)], Vec::new())
     }
@@ -232,42 +249,73 @@ const BELLINGCAT_PAGE: &str = r#"<html><head>
 <meta property="og:image" content="https://www.bellingcat.com/app/uploads/2022/04/bellingcat_HP_logo_black.jpg">
 </head></html>"#;
 
-fn post_page(rest_id: &str) -> String {
-    let payload = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": rest_id,
-        "details": {
-            "full_text": "A video post https://t.co/poster",
-            "created_at_ms": 1762785296789i64,
-            "display_text_range": [0, 12]
+const TEST_API_KEY: &str = "test-bearer-token-123";
+
+fn opts_with_key() -> Options {
+    Options {
+        api_key: Some(TEST_API_KEY.to_string()),
+        ..Options::default()
+    }
+}
+
+fn header_of<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn post_api_response(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "id": id,
+            "text": "A video post https://t.co/poster",
+            "created_at": "2025-11-10T14:34:56.789Z",
+            "display_text_range": [0, 12],
+            "author_id": "11348282",
+            "attachments": { "media_keys": ["7_poster"] },
+            "entities": {
+                "urls": [{
+                    "start": 13,
+                    "end": 32,
+                    "url": "https://t.co/poster",
+                    "display_url": "example.com/poster",
+                    "expanded_url": "https://example.com/poster"
+                }]
+            },
+            "public_metrics": {
+                "reply_count": 10,
+                "retweet_count": 20,
+                "quote_count": 2,
+                "like_count": 30,
+                "bookmark_count": 1,
+                "impression_count": 4000
+            }
         },
-        "core": { "user_results": { "result": {
-            "core": { "name": "NASA", "screen_name": "NASA" },
-            "verification": { "verified_type": "Government" },
-            "avatar": { "image_url": AVATAR_BASE },
-            "identity_profile_labels_highlighted_label": { "label": {
-                "description": "Government Organization",
-                "badge": { "url": "https://pbs.twimg.com/profile_images/1/badge_bigger.jpg" }
-            } }
-        } } },
-        "media_entities2": [{
-            "type": "video",
-            "media_url_https": POSTER_BASE,
-            "original_info": { "width": 3840, "height": 2160 },
-            "video_info": { "duration_millis": 86708 }
-        }],
-        "url_entities": [{
-            "url": "https://t.co/poster",
-            "display_url": "example.com/poster",
-            "expanded_url": "https://example.com/poster"
-        }],
-        "counts": { "reply_count": 10, "retweet_count": 20, "quote_count": 2, "favorite_count": 30, "bookmark_count": 1 },
-        "views": { "count": 4000 }
-    });
-    let escaped = serde_json::to_string(&serde_json::to_string(&payload).unwrap()).unwrap();
-    format!(
-        r#"<html><head><script>window.__INITIAL_STATE__ = {escaped};</script></head><body><article></article></body></html>"#
-    )
+        "includes": {
+            "users": [{
+                "id": "11348282",
+                "name": "NASA",
+                "username": "NASA",
+                "verified": true,
+                "verified_type": "government",
+                "profile_image_url": AVATAR_BASE,
+                "affiliation": {
+                    "description": "Government Organization",
+                    "badge_url": "https://pbs.twimg.com/profile_images/1/badge_bigger.jpg"
+                }
+            }],
+            "media": [{
+                "media_key": "7_poster",
+                "type": "video",
+                "preview_image_url": POSTER_BASE,
+                "width": 3840,
+                "height": 2160,
+                "duration_ms": 86708
+            }]
+        }
+    })
 }
 
 const POSTER_MEDIUM: &str = "https://pbs.twimg.com/amplify_video_thumb/2119833138889158657/img/tBwXGqHF9Nt0cudp?format=jpg&name=medium";
@@ -285,7 +333,7 @@ fn recording_host() -> Recorder {
         .png(VERCEL_IMAGE, 2400, 1256)
         .html(BELLINGCAT, BELLINGCAT_PAGE)
         .png(BELLINGCAT_IMAGE, 1200, 630)
-        .html(POST_URL, &post_page(POST_ID))
+        .api_tweet(POST_ID, post_api_response(POST_ID))
         .png(POSTER_MEDIUM, 864, 486)
         .png(POSTER_LARGE, 1440, 810)
         .png(AVATAR_X96, 96, 96)
@@ -555,7 +603,7 @@ fn json_posts_are_validated_and_filled() {
 #[test]
 fn an_x_post_url_becomes_a_post_with_its_poster() {
     let host = recording_host();
-    let mut opts = Options::default();
+    let mut opts = opts_with_key();
     opts.media = true;
     opts.width = 600.0;
     opts.dpr = 3.0;
@@ -570,12 +618,34 @@ fn an_x_post_url_becomes_a_post_with_its_poster() {
     assert_eq!(resolved.post.counts.as_ref().unwrap().reposts, 22);
     assert_eq!(resolved.source.id.as_deref(), Some(POST_ID));
     assert_eq!(resolved.source.app_version, None);
-    assert!(resolved
-        .source
-        .page_html
-        .as_deref()
-        .unwrap()
-        .contains("__INITIAL_STATE__"));
+    assert_eq!(resolved.source.page_html, None);
+
+    // The bearer token goes strictly to `https://api.x.com`, never to media CDNs
+    // or other hosts, and no `connection: close` disables keep-alive.
+    let requests = host.requests();
+    let api_req = requests
+        .iter()
+        .find(|r| r.url.starts_with("https://api.x.com/2/tweets/"))
+        .expect("called official X API v2");
+    assert_eq!(
+        header_of(api_req, "authorization"),
+        Some("Bearer test-bearer-token-123")
+    );
+    assert!(requests
+        .iter()
+        .all(|r| !r.url.starts_with("https://x.com/")));
+    assert!(requests
+        .iter()
+        .all(|r| header_of(r, "connection").is_none()));
+    for req in &requests {
+        if !req.url.starts_with("https://api.x.com/") {
+            assert!(
+                header_of(req, "authorization").is_none(),
+                "leaked Authorization header to {}",
+                req.url
+            );
+        }
+    }
 
     // The poster frame is `Media::data`, at the variant a 600px column needs at
     // dpr 3 (`large`, per docs/MEDIA.md).
@@ -590,7 +660,6 @@ fn an_x_post_url_becomes_a_post_with_its_poster() {
             .map(|asset| asset.variant.as_str()),
         Some("large")
     );
-    // The avatar is the 3x size, and the badge is the payload's own URL.
     assert!(resolved.post.author.avatar.is_some());
     assert!(resolved
         .post
@@ -605,19 +674,102 @@ fn an_x_post_url_becomes_a_post_with_its_poster() {
 }
 
 #[test]
-fn a_404_page_is_an_error_and_a_missing_payload_is_not_found() {
-    let host = Recorder::new().robots("https://x.com", "").html(
-        "https://x.com/i/status/2",
-        "<html><body>no payload here</body></html>",
+fn missing_api_key_is_rejected_for_x_post_urls_and_redacted_in_debug() {
+    let host = recording_host();
+    let error = block_on(run(POST_URL, Options::default(), &host)).unwrap_err();
+    assert_eq!(error.code(), "missing_api_key");
+    assert_eq!(error.status(), 401);
+    assert!(
+        host.requests().is_empty(),
+        "must not send unauthenticated call"
     );
-    let error = block_on(run(
+
+    // Plain text and `Options` Debug output never leak the token.
+    let opts = opts_with_key();
+    let dbg = format!("{opts:?}");
+    assert!(!dbg.contains(TEST_API_KEY), "Debug leaked api_key: {dbg}");
+    assert!(dbg.contains("<redacted>"));
+    let serialized = serde_json::to_string(&opts).unwrap();
+    assert!(
+        !serialized.contains(TEST_API_KEY),
+        "Serialize leaked api_key"
+    );
+
+    // Leading "Bearer " prefix is normalized away.
+    let mut prefixed = Options::default();
+    prefixed.api_key = Some(format!("  Bearer {TEST_API_KEY}  "));
+    block_on(run(POST_URL, prefixed, &host)).unwrap();
+    assert_eq!(
+        header_of(&host.requests()[0], "authorization"),
+        Some("Bearer test-bearer-token-123")
+    );
+
+    // Header injection characters are refused.
+    let mut bad = Options::default();
+    bad.api_key = Some("abc\r\nx-evil: 1".to_string());
+    let err = block_on(run(POST_URL, bad, &host)).unwrap_err();
+    assert_eq!(err.code(), "invalid_json");
+    assert_eq!(err.status(), 400);
+}
+
+#[test]
+fn api_errors_map_to_expected_codes_and_statuses() {
+    // 200 with `errors: [resource-not-found]` and no `data` (standard X API v2).
+    let host = Recorder::new().api_tweet(
+        "2",
+        serde_json::json!({
+            "errors": [{
+                "type": "https://api.twitter.com/2/problems/resource-not-found",
+                "title": "Not Found Error",
+                "detail": "Could not find tweet with id: [2]."
+            }]
+        }),
+    );
+    let err = block_on(run(
         "https://x.com/someone/status/2",
-        Options::default(),
+        opts_with_key(),
         &host,
     ))
     .unwrap_err();
-    assert_eq!(error.code(), "not_found");
-    assert_eq!(error.status(), 404);
+    assert_eq!(err.code(), "not_found");
+    assert_eq!(err.status(), 404);
+
+    // 200 with `not-authorized-for-resource` (protected post).
+    let host = Recorder::new().api_tweet(
+        "3",
+        serde_json::json!({
+            "errors": [{
+                "type": "https://api.twitter.com/2/problems/not-authorized-for-resource",
+                "detail": "Sorry, you are not authorized to see the Tweet with id: [3]."
+            }]
+        }),
+    );
+    let err = block_on(run(
+        "https://x.com/someone/status/3",
+        opts_with_key(),
+        &host,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert_eq!(err.status(), 403);
+
+    // HTTP 401, 429, and redirect refusal (never forward Authorization).
+    for (status, code, want_status) in [
+        (401, "unauthorized", 401),
+        (429, "rate_limited", 429),
+        (302, "http_status", 502),
+    ] {
+        let host = Recorder::new().on(
+            &post::api_tweet_url("4"),
+            status,
+            &[("location", "https://evil.example/")],
+            r#"{"title":"Err","detail":"nope"}"#,
+        );
+        let err = block_on(run("https://x.com/i/status/4", opts_with_key(), &host)).unwrap_err();
+        assert_eq!(err.code(), code);
+        assert_eq!(err.status(), want_status);
+        assert_eq!(host.requests().len(), 1);
+    }
 }
 
 #[test]
@@ -666,48 +818,74 @@ fn base64_round_trips() {
 const QUOTED_ID: &str = "2118152230260092940";
 const QUOTED_URL: &str = "https://x.com/i/status/2118152230260092940";
 
-fn quoted_page() -> String {
-    let payload = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": QUOTED_ID,
-        "details": { "full_text": "the original post", "created_at_ms": 1762000000000i64, "display_text_range": [0, 17] },
-        "core": { "user_results": { "result": {
-            "core": { "name": "Guillermo Rauch", "screen_name": "rauchg" },
-            "verification": { "is_blue_verified": true },
-            "avatar": { "image_url": "https://pbs.twimg.com/profile_images/9/abc_normal.jpg" }
-        } } },
-        "media_entities2": [{
-            "type": "photo",
-            "media_url_https": "https://pbs.twimg.com/media/QUOTED.jpg",
-            "original_info": { "width": 1200, "height": 800 }
-        }],
-        // A quoted post that itself quotes: that is `post.quote.quote` (level 2),
-        // drawn by X's nested preview with a 16 px avatar and one thumbnail.
-        "quoted_tweet_results": { "result": {
-            "__typename": "Tweet",
-            "rest_id": "1000",
-            "details": { "full_text": "the inner post", "created_at_ms": 1761900000000i64 },
-            "core": { "user_results": { "result": {
-                "core": { "name": "Inner", "screen_name": "inner" },
-                "verification": { "verified_type": "Business" },
-                "avatar": { "image_url": "https://pbs.twimg.com/profile_images/77/inner_normal.jpg" },
-                "identity_profile_labels_highlighted_label": { "label": {
-                    "description": "Inner org",
-                    "badge": { "url": "https://pbs.twimg.com/profile_images/77/badge_bigger.jpg" }
-                } }
-            } } },
-            "media_entities2": [{
-                "type": "photo",
-                "media_url_https": "https://pbs.twimg.com/media/INNER.jpg",
-                "original_info": { "width": 1280, "height": 720 },
-                "ext_alt_text": "the inner photo"
-            }]
-        } },
-        "counts": { "reply_count": 1, "retweet_count": 2, "quote_count": 3, "favorite_count": 4 },
-        "views": { "count": 5 }
-    });
-    let escaped = serde_json::to_string(&serde_json::to_string(&payload).unwrap()).unwrap();
-    format!(r#"<html><head><script>window.__INITIAL_STATE__ = {escaped};</script></head></html>"#)
+fn quoted_api_response() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "id": QUOTED_ID,
+            "text": "the original post",
+            "created_at": "2025-11-01T12:26:40.000Z",
+            "display_text_range": [0, 17],
+            "author_id": "9",
+            "attachments": { "media_keys": ["3_quoted"] },
+            "referenced_tweets": [{ "type": "quoted", "id": "1000" }],
+            "public_metrics": {
+                "reply_count": 1,
+                "retweet_count": 2,
+                "quote_count": 3,
+                "like_count": 4,
+                "impression_count": 5
+            }
+        },
+        "includes": {
+            "tweets": [{
+                "id": "1000",
+                "text": "the inner post",
+                "created_at": "2025-10-31T08:40:00.000Z",
+                "author_id": "77",
+                "attachments": { "media_keys": ["3_inner"] },
+                "referenced_tweets": [{ "type": "quoted", "id": "9999" }]
+            }],
+            "users": [
+                {
+                    "id": "9",
+                    "name": "Guillermo Rauch",
+                    "username": "rauchg",
+                    "verified": true,
+                    "verified_type": "blue",
+                    "profile_image_url": "https://pbs.twimg.com/profile_images/9/abc_normal.jpg"
+                },
+                {
+                    "id": "77",
+                    "name": "Inner",
+                    "username": "inner",
+                    "verified": true,
+                    "verified_type": "business",
+                    "profile_image_url": "https://pbs.twimg.com/profile_images/77/inner_normal.jpg",
+                    "affiliation": {
+                        "description": "Inner org",
+                        "badge_url": "https://pbs.twimg.com/profile_images/77/badge_bigger.jpg"
+                    }
+                }
+            ],
+            "media": [
+                {
+                    "media_key": "3_quoted",
+                    "type": "photo",
+                    "url": "https://pbs.twimg.com/media/QUOTED.jpg",
+                    "width": 1200,
+                    "height": 800
+                },
+                {
+                    "media_key": "3_inner",
+                    "type": "photo",
+                    "url": "https://pbs.twimg.com/media/INNER.jpg",
+                    "width": 1280,
+                    "height": 720,
+                    "alt_text": "the inner photo"
+                }
+            ]
+        }
+    })
 }
 
 const QUOTED_QUOTE_SMALL: &str = "https://pbs.twimg.com/media/INNER?format=jpg&name=small";
@@ -720,13 +898,11 @@ const QUOTED_LARGE: &str = "https://pbs.twimg.com/media/QUOTED?format=jpg&name=l
 
 fn quote_host() -> Recorder {
     recording_host()
-        .html(QUOTED_URL, &quoted_page())
+        .api_tweet(QUOTED_ID, quoted_api_response())
         .png(QUOTED_MEDIUM, 960, 640)
         .png(QUOTED_LARGE, 1200, 800)
         .png(QUOTED_AVATAR_X96, 96, 96)
         .png(QUOTED_AVATAR_NORMAL, 48, 48)
-        // The nested preview's thumbnail and avatar (a 64 px square and a 16 px
-        // chip, so the `small` variant and `_normal` avatar cover every dpr).
         .png(QUOTED_QUOTE_SMALL, 680, 383)
         .png(QUOTED_QUOTE_AVATAR, 48, 48)
         .png(QUOTED_QUOTE_BADGE, 73, 73)
@@ -735,7 +911,7 @@ fn quote_host() -> Recorder {
 #[test]
 fn a_trailing_status_url_becomes_the_quote() {
     let host = quote_host();
-    let mut opts = Options::default();
+    let mut opts = opts_with_key();
     opts.media = true;
     opts.width = 600.0;
     opts.dpr = 2.0;
@@ -843,9 +1019,7 @@ fn a_status_url_mid_sentence_is_not_a_quote() {
 
 #[test]
 fn share_sheet_suffixes_still_quote() {
-    let host = Recorder::new()
-        .robots("https://x.com", "")
-        .html(QUOTED_URL, &quoted_page());
+    let host = Recorder::new().api_tweet(QUOTED_ID, quoted_api_response());
     for variant in [
         "https://twitter.com/rauchg/status/2118152230260092940?s=20&t=abc",
         "https://mobile.twitter.com/rauchg/status/2118152230260092940?s=20",
@@ -854,7 +1028,7 @@ fn share_sheet_suffixes_still_quote() {
     ] {
         let resolved = block_on(run(
             &format!("look at this\n\n{variant}"),
-            Options::default(),
+            opts_with_key(),
             &host,
         ))
         .unwrap();
@@ -866,14 +1040,9 @@ fn share_sheet_suffixes_still_quote() {
 }
 
 // ---------------------------------------------------------------------------
-// Two levels of quotes, on a post URL
+// Two levels of quotes, on a post URL (via follow-up X API v2 call)
 // ---------------------------------------------------------------------------
 
-/// The shape of `elonmusk.html:2119812607117062451`: the root quotes a post that
-/// quotes another, and the second level arrives twice — a six-key stub in
-/// `quoted_tweet_results`, the real post in `nested_quoted_tweet_results`. The
-/// real copy has a *video* (so `Media::data` must be its poster) and a third
-/// level, which has to be dropped.
 const NESTED_ROOT_ID: &str = "2119812607117062451";
 const NESTED_ROOT_URL: &str = "https://x.com/i/status/2119812607117062451";
 const QUOTER_ID: &str = "2119805979583828413";
@@ -886,80 +1055,92 @@ const INNER_POSTER_SMALL: &str =
 const INNER_AVATAR_NORMAL: &str = "https://pbs.twimg.com/profile_images/24/inner_normal.jpg";
 const INNER_BADGE_BIGGER: &str = "https://pbs.twimg.com/profile_images/24/badge_bigger.jpg";
 
-fn nested_root_page() -> String {
-    let inner_stub = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": INNER_POST_ID,
-        "id": INNER_POST_ID
-    });
-    let inner_rich = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": INNER_POST_ID,
-        "details": {
-            "full_text": "Tesla has started the Earthworks for Project X",
-            "created_at_ms": 1762700000000i64
+fn nested_root_api() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "id": NESTED_ROOT_ID,
+            "text": "Wow https://t.co/nested",
+            "created_at": "2025-11-10T14:34:56.789Z",
+            "author_id": "44196397",
+            "referenced_tweets": [{ "type": "quoted", "id": QUOTER_ID }],
+            "entities": {
+                "urls": [{
+                    "start": 4,
+                    "end": 23,
+                    "url": "https://t.co/nested",
+                    "expanded_url": format!("https://x.com/SawyerMerritt/status/{QUOTER_ID}"),
+                    "display_url": "x.com/someone/status…"
+                }]
+            }
         },
-        "core": { "user_results": { "result": {
-            "core": { "name": "SERobinsonJr", "screen_name": "SERobinsonJr" },
-            "verification": { "is_blue_verified": true },
-            "avatar": { "image_url": INNER_AVATAR_NORMAL },
-            "identity_profile_labels_highlighted_label": { "label": {
-                "description": "Tesla",
-                "badge": { "url": INNER_BADGE_BIGGER }
-            } }
-        } } },
-        "media_entities2": [{
-            "type": "video",
-            "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/9/inner.jpg",
-            "original_info": { "width": 2560, "height": 1440 },
-            "video_info": { "duration_millis": 42500 }
-        }],
-        // A third level: present in the payload, dropped by the resolver.
-        "quoted_tweet_results": { "result": {
-            "__typename": "Tweet",
-            "rest_id": DEEPEST_ID,
-            "details": { "full_text": "the deepest post" },
-            "core": { "user_results": { "result": { "core": { "name": "Deep", "screen_name": "deep" } } } }
-        } }
-    });
-    let quoter = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": QUOTER_ID,
-        "details": { "full_text": "Tesla has officially started construction", "created_at_ms": 1762750000000i64 },
-        "core": { "user_results": { "result": {
-            "core": { "name": "Sawyer Merritt", "screen_name": "SawyerMerritt" },
-            "avatar": { "image_url": "https://pbs.twimg.com/profile_images/42/quoter_normal.jpg" }
-        } } },
-        "media_entities2": [{
-            "type": "photo",
-            "media_url_https": "https://pbs.twimg.com/media/QUOTER.jpg",
-            "original_info": { "width": 1600, "height": 900 }
-        }],
-        // X's two slots at depth 2: a stub, and the real post.
-        "quoted_tweet_results": { "result": inner_stub },
-        "nested_quoted_tweet_results": { "result": inner_rich }
-    });
-    let root = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": NESTED_ROOT_ID,
-        "details": { "full_text": "Wow https://t.co/nested", "created_at_ms": 1762785296789i64 },
-        "core": { "user_results": { "result": {
-            "core": { "name": "Elon Musk", "screen_name": "elonmusk" },
-            "verification": { "is_blue_verified": true }
-        } } },
-        "quoted_tweet_results": { "result": quoter },
-        "url_entities": [{ "url": "https://t.co/nested", "display_url": "x.com/someone/status…" }]
-    });
-    let escaped = serde_json::to_string(&serde_json::to_string(&root).unwrap()).unwrap();
-    format!(r#"<html><head><script>window.__INITIAL_STATE__ = {escaped};</script></head></html>"#)
+        "includes": {
+            "tweets": [{
+                "id": QUOTER_ID,
+                "text": "Tesla has officially started construction",
+                "created_at": "2025-11-10T04:46:40.000Z",
+                "author_id": "42",
+                "attachments": { "media_keys": ["3_quoter"] },
+                "referenced_tweets": [{ "type": "quoted", "id": INNER_POST_ID }]
+            }],
+            "users": [
+                { "id": "44196397", "name": "Elon Musk", "username": "elonmusk", "verified": true, "verified_type": "blue" },
+                { "id": "42", "name": "Sawyer Merritt", "username": "SawyerMerritt", "profile_image_url": "https://pbs.twimg.com/profile_images/42/quoter_normal.jpg" }
+            ],
+            "media": [{
+                "media_key": "3_quoter",
+                "type": "photo",
+                "url": "https://pbs.twimg.com/media/QUOTER.jpg",
+                "width": 1600,
+                "height": 900
+            }]
+        }
+    })
+}
+
+fn nested_inner_api() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "id": INNER_POST_ID,
+            "text": "Tesla has started the Earthworks for Project X",
+            "created_at": "2025-11-09T14:53:20.000Z",
+            "author_id": "24",
+            "attachments": { "media_keys": ["7_inner"] },
+            "referenced_tweets": [{ "type": "quoted", "id": DEEPEST_ID }]
+        },
+        "includes": {
+            "tweets": [{
+                "id": DEEPEST_ID,
+                "text": "the deepest post",
+                "author_id": "99"
+            }],
+            "users": [
+                {
+                    "id": "24",
+                    "name": "SERobinsonJr",
+                    "username": "SERobinsonJr",
+                    "verified": true,
+                    "verified_type": "blue",
+                    "profile_image_url": INNER_AVATAR_NORMAL,
+                    "affiliation": { "description": "Tesla", "badge_url": INNER_BADGE_BIGGER }
+                },
+                { "id": "99", "name": "Deep", "username": "deep" }
+            ],
+            "media": [{
+                "media_key": "7_inner",
+                "type": "video",
+                "preview_image_url": "https://pbs.twimg.com/amplify_video_thumb/9/inner.jpg",
+                "width": 2560,
+                "height": 1440,
+                "duration_ms": 42500
+            }]
+        }
+    })
 }
 
 fn nested_host() -> Recorder {
     Recorder::new()
-        .robots("https://x.com", "")
-        .robots("https://t.co", "")
-        .robots("https://pbs.twimg.com", "")
-        .html(NESTED_ROOT_URL, &nested_root_page())
+        .api_tweet(NESTED_ROOT_ID, nested_root_api())
+        .api_tweet(INNER_POST_ID, nested_inner_api())
         .png(QUOTER_PHOTO_SMALL, 680, 383)
         .png(QUOTER_AVATAR_X96, 96, 96)
         .png(INNER_POSTER_SMALL, 680, 383)
@@ -968,9 +1149,9 @@ fn nested_host() -> Recorder {
 }
 
 #[test]
-fn a_post_url_reads_the_rich_nested_payload_not_the_stub() {
+fn a_post_url_fetches_level2_nested_quote_and_stops_at_depth_2() {
     let host = nested_host();
-    let mut opts = Options::default();
+    let mut opts = opts_with_key();
     opts.media = true;
     opts.width = 390.0;
     opts.dpr = 2.0;
@@ -1106,18 +1287,9 @@ fn post_json_keeps_its_nested_quote_and_its_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// One post, several SSR copies
+// Business accounts, affiliation badges, and polls
 // ---------------------------------------------------------------------------
 
-/// `x.com/cursor_ai/status/2118458629091426304` (captured 2026-11-10): X's detail
-/// page ships the post **three** times. The first and third copies carry the
-/// full author (`profile_image_shape: "Square"`, the affiliation label with its
-/// badge); the second is the client-extension fragment — identical `full_text`
-/// and `media_entities2`, but a `user_results` with no shape and no label.
-///
-/// The old rule ("the later copy wins on a tie") replaced the real copy with the
-/// fragment, so the playground drew a round avatar and no gold badge for a
-/// square, affiliated account.
 const CURSOR_ID: &str = "2118458629091426304";
 const CURSOR_URL: &str = "https://x.com/i/status/2118458629091426304";
 const CURSOR_TEXT: &str =
@@ -1129,90 +1301,52 @@ const CURSOR_BADGE: &str =
 const CURSOR_PHOTO_MEDIUM: &str = "https://pbs.twimg.com/media/CURSOR?format=jpg&name=medium";
 const CURSOR_PHOTO_LARGE: &str = "https://pbs.twimg.com/media/CURSOR?format=jpg&name=large";
 
-fn cursor_copy(rich: bool) -> serde_json::Value {
-    let user = if rich {
-        serde_json::json!({
-            "__typename": "User",
-            "id": "VXNlcjox",
-            "rest_id": "1",
-            "core": { "name": "Cursor", "screen_name": "cursor_ai" },
-            "avatar": { "image_url": "https://pbs.twimg.com/profile_images/2014362901854085120/4V5n0JpK_normal.jpg" },
-            "verification": { "verified_type": "Business", "is_blue_verified": true },
-            "profile_image_shape": "Square",
-            "identity_profile_labels_highlighted_label": { "label": {
-                "description": "Cursor",
-                "badge": { "url": CURSOR_BADGE }
-            } }
-        })
-    } else {
-        // The client-extension fragment: same identity, none of the drawing data.
-        serde_json::json!({
-            "__typename": "User",
-            "id": "VXNlcjox",
-            "rest_id": "1",
-            "core": { "name": "Cursor", "screen_name": "cursor_ai" },
-            "avatar": { "image_url": "https://pbs.twimg.com/profile_images/2014362901854085120/4V5n0JpK_normal.jpg" },
-            "verification": { "is_blue_verified": true }
-        })
-    };
-    serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": CURSOR_ID,
-        "details": {
-            // Identical text: this is what made the score a tie.
-            "full_text": CURSOR_TEXT,
-            "created_at_ms": 1762380000000i64,
-            "display_text_range": [0, CURSOR_TEXT.chars().count()]
-        },
-        "core": { "user_results": { "result": user } },
-        "media_entities2": [{
-            "type": "photo",
-            "media_url_https": "https://pbs.twimg.com/media/CURSOR.jpg",
-            "original_info": { "width": 2048, "height": 1152 }
-        }],
-        "counts": { "reply_count": 210, "retweet_count": 480, "quote_count": 90, "favorite_count": 5200 },
-        "views": { "count": 400000 }
-    })
-}
-
-/// The page: rich copy, slim fragment, rich copy — in that order, each in its own
-/// escaped JSON chunk, as the server render ships them.
-fn cursor_page() -> String {
-    let chunks: Vec<String> = [true, false, true]
-        .iter()
-        .map(|rich| {
-            let escaped =
-                serde_json::to_string(&serde_json::to_string(&cursor_copy(*rich)).unwrap())
-                    .unwrap();
-            format!(r#"<script>__CHUNK__ = {escaped};</script>"#)
-        })
-        .collect();
-    format!("<html><head>{}</head><body></body></html>", chunks.join(""))
-}
-
 #[test]
-fn a_slim_ssr_copy_does_not_wipe_the_author_metadata() {
+fn business_account_gets_square_avatar_and_affiliate_badge() {
     let host = recording_host()
-        .robots("https://pbs.twimg.com", "")
-        .html(CURSOR_URL, &cursor_page())
+        .api_tweet(
+            CURSOR_ID,
+            serde_json::json!({
+                "data": {
+                    "id": CURSOR_ID,
+                    "text": CURSOR_TEXT,
+                    "created_at": "2025-11-05T22:00:00.000Z",
+                    "author_id": "1",
+                    "attachments": { "media_keys": ["3_cursor"] },
+                    "public_metrics": {
+                        "reply_count": 210,
+                        "retweet_count": 480,
+                        "quote_count": 90,
+                        "like_count": 5200,
+                        "impression_count": 400000
+                    }
+                },
+                "includes": {
+                    "users": [{
+                        "id": "1",
+                        "name": "Cursor",
+                        "username": "cursor_ai",
+                        "verified": true,
+                        "verified_type": "business",
+                        "profile_image_url": "https://pbs.twimg.com/profile_images/2014362901854085120/4V5n0JpK_normal.jpg",
+                        "affiliation": { "description": "Cursor", "badge_url": CURSOR_BADGE }
+                    }],
+                    "media": [{
+                        "media_key": "3_cursor",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/CURSOR.jpg",
+                        "width": 2048,
+                        "height": 1152
+                    }]
+                }
+            }),
+        )
         .png(CURSOR_AVATAR, 96, 96)
         .png(CURSOR_BADGE, 73, 73)
-        // One media slot at 600 px / dpr 2 is a 908 px box: `medium` (1200w).
         .png(CURSOR_PHOTO_MEDIUM, 1200, 675)
         .png(CURSOR_PHOTO_LARGE, 2048, 1152);
 
-    // The three copies collapse to one payload.
-    let payloads = post::extract_payloads(&cursor_page());
-    assert_eq!(payloads.len(), 1, "one post, three chunks → one payload");
-    assert_eq!(
-        payloads[0]
-            .pointer("/core/user_results/result/profile_image_shape")
-            .and_then(serde_json::Value::as_str),
-        Some("Square"),
-        "the kept payload has the author metadata"
-    );
-
-    let mut opts = Options::default();
+    let mut opts = opts_with_key();
     opts.media = true;
     opts.width = 600.0;
     opts.dpr = 2.0;
@@ -1220,21 +1354,12 @@ fn a_slim_ssr_copy_does_not_wipe_the_author_metadata() {
     let author = &resolved.post.author;
     assert_eq!(author.handle, "cursor_ai");
     assert_eq!(author.name, "Cursor");
-    assert!(
-        author.square_avatar,
-        "the square avatar survives the slim copy"
-    );
-    let affiliate = author
-        .affiliate
-        .as_ref()
-        .expect("the affiliation label survives the slim copy");
+    assert_eq!(author.verified, xeet_core::model::Verified::Business);
+    assert!(author.square_avatar);
+    let affiliate = author.affiliate.as_ref().expect("affiliation label");
     assert_eq!(affiliate.name, "Cursor");
-    assert!(affiliate.badge.is_some(), "the badge image is inlined");
-    assert!(
-        resolved.media.contains_key(CURSOR_BADGE),
-        "and it is in source.media for the page's own requests"
-    );
-    // The text and the media are the post's, not a fragment's leftovers.
+    assert!(affiliate.badge.is_some());
+    assert!(resolved.media.contains_key(CURSOR_BADGE));
     assert_eq!(resolved.post.text, CURSOR_TEXT);
     assert_eq!(resolved.post.media.len(), 1);
     assert!(resolved.post.media[0].data.is_some());
@@ -1252,46 +1377,61 @@ const ATTACH_POSTER_MEDIUM: &str =
 const ATTACH_AVATAR: &str = "https://pbs.twimg.com/profile_images/1/abc_normal.jpg";
 
 /// A post with one video, by `cursor_ai` — what a `/video/1` link points at.
-fn attach_page(handle: &str, source: Option<&str>) -> String {
-    let mut media = serde_json::json!({
-        "type": "video",
-        "media_url_https": ATTACH_POSTER,
-        "original_info": { "width": 1280, "height": 720 },
-        "video_info": { "duration_millis": 42000 },
-        "ext_alt_text": "a terminal full of code"
-    });
+fn attach_api_response(handle: &str, source: Option<&str>) -> serde_json::Value {
+    let mut attachments = serde_json::json!({ "media_keys": ["7_attach"] });
+    let mut included_tweets = Vec::new();
+    let mut included_users = vec![serde_json::json!({
+        "id": "10",
+        "name": "Cursor",
+        "username": handle,
+        "profile_image_url": ATTACH_AVATAR,
+        "verified": true,
+        "verified_type": "blue"
+    })];
     if let Some(source_handle) = source {
-        media["source_user_results"] = serde_json::json!({
-            "result": {
-                "__typename": "User",
-                "rest_id": "4242",
-                "core": { "name": "NFL", "screen_name": source_handle },
-                "avatar": { "image_url": "https://pbs.twimg.com/profile_images/9/nfl_normal.jpg" },
-                "verification": { "verified_type": "Business", "is_blue_verified": true },
-                "profile_image_shape": "Square"
-            }
-        });
+        attachments["media_source_tweet_id"] = serde_json::json!(["5555"]);
+        included_tweets.push(serde_json::json!({
+            "id": "5555",
+            "text": "source",
+            "author_id": "4242"
+        }));
+        included_users.push(serde_json::json!({
+            "id": "4242",
+            "name": "NFL",
+            "username": source_handle,
+            "profile_image_url": "https://pbs.twimg.com/profile_images/9/nfl_normal.jpg",
+            "verified": true,
+            "verified_type": "business"
+        }));
     }
-    let payload = serde_json::json!({
-        "__typename": "Tweet",
-        "rest_id": ATTACH_ID,
-        "details": { "full_text": "the original post", "created_at_ms": 1762380000000i64 },
-        "core": { "user_results": { "result": {
-            "core": { "name": "Cursor", "screen_name": handle },
-            "avatar": { "image_url": ATTACH_AVATAR },
-            "verification": { "is_blue_verified": true }
-        } } },
-        "media_entities2": [media],
-        "counts": { "reply_count": 1, "retweet_count": 2, "quote_count": 3, "favorite_count": 4 }
-    });
-    let escaped = serde_json::to_string(&serde_json::to_string(&payload).unwrap()).unwrap();
-    format!(r#"<html><head><script>window.__STATE__ = {escaped};</script></head></html>"#)
+    serde_json::json!({
+        "data": {
+            "id": ATTACH_ID,
+            "text": "the original post",
+            "created_at": "2025-11-05T22:00:00.000Z",
+            "author_id": "10",
+            "attachments": attachments,
+            "public_metrics": { "reply_count": 1, "retweet_count": 2, "quote_count": 3, "like_count": 4 }
+        },
+        "includes": {
+            "tweets": included_tweets,
+            "users": included_users,
+            "media": [{
+                "media_key": "7_attach",
+                "type": "video",
+                "preview_image_url": ATTACH_POSTER,
+                "width": 1280,
+                "height": 720,
+                "duration_ms": 42000,
+                "alt_text": "a terminal full of code"
+            }]
+        }
+    })
 }
 
 fn attach_host(handle: &str, source: Option<&str>) -> Recorder {
     Recorder::new()
-        .robots("https://x.com", "")
-        .html(ATTACH_URL, &attach_page(handle, source))
+        .api_tweet(ATTACH_ID, attach_api_response(handle, source))
         .png(ATTACH_POSTER_MEDIUM, 1280, 720)
         .png(ATTACH_AVATAR, 48, 48)
         .png(
@@ -1302,7 +1442,7 @@ fn attach_host(handle: &str, source: Option<&str>) -> Recorder {
 }
 
 fn attach_options() -> Options {
-    let mut opts = Options::default();
+    let mut opts = opts_with_key();
     opts.media = true;
     opts.width = 600.0;
     opts.dpr = 2.0;
@@ -1477,14 +1617,15 @@ fn clock_stamps_post_now_and_nested_quotes_while_explicit_now_wins() {
     );
 
     let host = Recorder::new()
-        .robots("https://x.com", "")
-        .html(NESTED_ROOT_URL, &nested_root_page());
+        .api_tweet(NESTED_ROOT_ID, nested_root_api())
+        .api_tweet(INNER_POST_ID, nested_inner_api());
     let clock = FixedClock(1_794_873_600_456);
 
     // Default options + Clock → stamps post.now and nested quotes in UTC.
     let resolved = block_on(resolve(
         NESTED_ROOT_URL,
         Options {
+            api_key: Some(TEST_API_KEY.to_string()),
             media: false,
             max_links: 0,
             ..Options::default()
@@ -1508,6 +1649,7 @@ fn clock_stamps_post_now_and_nested_quotes_while_explicit_now_wins() {
     let explicit = block_on(resolve(
         NESTED_ROOT_URL,
         Options {
+            api_key: Some(TEST_API_KEY.to_string()),
             media: false,
             max_links: 0,
             now: Some("2025-01-02T03:04:05.000Z".to_string()),
@@ -1542,4 +1684,358 @@ fn clock_stamps_post_now_and_nested_quotes_while_explicit_now_wins() {
     // No clock and `now_ms == 0` leaves `post.now` unset for pure unit callers.
     let unclocked = block_on(run("plain draft", Options::default(), &host)).unwrap();
     assert_eq!(unclocked.post.now, None);
+}
+
+#[test]
+fn api_unwound_url_skips_tco_and_attachments_skip_unused_card_crawl() {
+    // No attachment: crawls `unwound_url` directly without touching `t.co`.
+    let host = Recorder::new()
+        .api_tweet(
+            "500",
+            serde_json::json!({
+                "data": {
+                    "id": "500",
+                    "text": "Read https://t.co/daemons",
+                    "author_id": "1",
+                    "entities": {
+                        "urls": [{
+                            "start": 5,
+                            "end": 25,
+                            "url": "https://t.co/daemons",
+                            "expanded_url": "https://vercel.com/old",
+                            "unwound_url": VERCEL,
+                            "display_url": "vercel.com/changelog/verc…"
+                        }]
+                    }
+                },
+                "includes": {
+                    "users": [{ "id": "1", "name": "Vercel", "username": "vercel", "verified_type": "business" }]
+                }
+            }),
+        )
+        .robots("https://vercel.com", "")
+        .html(VERCEL, VERCEL_PAGE)
+        .png(VERCEL_IMAGE, 2400, 1256);
+
+    let mut opts = opts_with_key();
+    opts.media = true;
+    let resolved = block_on(run("https://x.com/vercel/status/500", opts, &host)).unwrap();
+    assert!(
+        host.requested_urls().iter().all(|u| !u.contains("t.co")),
+        "should skip t.co when unwound_url is provided: {:?}",
+        host.requested_urls()
+    );
+    assert_eq!(
+        resolved.post.links["https://t.co/daemons"].card.as_deref(),
+        Some("summary_large_image")
+    );
+    assert_eq!(resolved.links["https://t.co/daemons"].final_url, VERCEL);
+
+    // With media attached: skips external card crawl completely.
+    let host = Recorder::new()
+        .api_tweet(
+            "501",
+            serde_json::json!({
+                "data": {
+                    "id": "501",
+                    "text": "Look https://t.co/daemons",
+                    "author_id": "1",
+                    "attachments": { "media_keys": ["3_p"] },
+                    "entities": {
+                        "urls": [{
+                            "start": 5,
+                            "end": 25,
+                            "url": "https://t.co/daemons",
+                            "unwound_url": VERCEL,
+                            "display_url": "vercel.com/changelog/verc…"
+                        }]
+                    }
+                },
+                "includes": {
+                    "users": [{ "id": "1", "name": "Vercel", "username": "vercel" }],
+                    "media": [{ "media_key": "3_p", "type": "photo", "url": "https://pbs.twimg.com/media/P.jpg", "width": 800, "height": 600 }]
+                }
+            }),
+        )
+        .png("https://pbs.twimg.com/media/P?format=jpg&name=medium", 800, 600);
+    let mut opts = opts_with_key();
+    opts.media = true;
+    let resolved = block_on(run("https://x.com/vercel/status/501", opts, &host)).unwrap();
+    assert!(
+        host.requested_urls()
+            .iter()
+            .all(|u| !u.contains("vercel.com") && !u.contains("t.co")),
+        "must skip unused card crawl when post has media: {:?}",
+        host.requested_urls()
+    );
+    assert_eq!(
+        resolved.post.links["https://t.co/daemons"]
+            .display
+            .as_deref(),
+        Some("vercel.com/changelog/verc…")
+    );
+}
+
+#[test]
+fn api_polls_and_batched_missing_tweets_are_resolved() {
+    let host = Recorder::new()
+        .api_tweet(
+            "600",
+            serde_json::json!({
+                "data": {
+                    "id": "600",
+                    "text": "Vote!",
+                    "author_id": "1",
+                    "attachments": { "poll_ids": ["p1"] },
+                    "referenced_tweets": [{ "type": "quoted", "id": "601" }]
+                },
+                "includes": {
+                    "tweets": [{
+                        "id": "601",
+                        "text": "Q1",
+                        "author_id": "2",
+                        "attachments": { "media_keys": ["7_v"], "media_source_tweet_id": ["700"] },
+                        "referenced_tweets": [{ "type": "quoted", "id": "602" }]
+                    }],
+                    "users": [
+                        { "id": "1", "name": "A", "username": "a" },
+                        { "id": "2", "name": "B", "username": "b" }
+                    ],
+                    "media": [{
+                        "media_key": "7_v",
+                        "type": "video",
+                        "preview_image_url": "https://pbs.twimg.com/amplify_video_thumb/1/img/V.jpg",
+                        "width": 1280,
+                        "height": 720
+                    }],
+                    "polls": [{
+                        "id": "p1",
+                        "voting_status": "closed",
+                        "options": [
+                            { "position": 2, "label": "Rust", "votes": 80 },
+                            { "position": 1, "label": "JS", "votes": 20 }
+                        ]
+                    }]
+                }
+            }),
+        )
+        // Both missing IDs ("602" level-2 quote and "700" media source) batched into one request!
+        .api_tweets(
+            &["602", "700"],
+            serde_json::json!({
+                "data": [
+                    { "id": "602", "text": "Q2", "author_id": "3" },
+                    { "id": "700", "text": "Source", "author_id": "4" }
+                ],
+                "includes": {
+                    "users": [
+                        { "id": "3", "name": "C", "username": "c" },
+                        { "id": "4", "name": "NFL", "username": "NFL", "verified_type": "business" }
+                    ]
+                }
+            }),
+        );
+    let resolved = block_on(run("https://x.com/a/status/600", opts_with_key(), &host)).unwrap();
+    let poll = resolved.post.poll.expect("poll resolved");
+    assert_eq!(poll.choices, vec!["JS", "Rust"]);
+    assert_eq!(poll.votes, Some(vec![20, 80]));
+    assert_eq!(poll.seconds_left, None);
+    let q1 = resolved.post.quote.unwrap();
+    assert_eq!(q1.media[0].source_author.as_ref().unwrap().handle, "NFL");
+    assert_eq!(q1.quote.unwrap().text, "Q2");
+    assert!(host
+        .requested_urls()
+        .iter()
+        .any(|u| u.starts_with("https://api.x.com/2/tweets?ids=602,700&")));
+}
+
+#[test]
+fn duplicate_images_and_robots_are_coalesced_and_cached_images_skip_fetch() {
+    let shared_avatar = "https://pbs.twimg.com/profile_images/9/same_x96.jpg";
+    let host = Recorder::new()
+        .api_tweet(
+            "800",
+            serde_json::json!({
+                "data": {
+                    "id": "800",
+                    "text": "self quote",
+                    "author_id": "9",
+                    "referenced_tweets": [{ "type": "quoted", "id": "801" }]
+                },
+                "includes": {
+                    "tweets": [{ "id": "801", "text": "earlier", "author_id": "9" }],
+                    "users": [{
+                        "id": "9",
+                        "name": "Same",
+                        "username": "same",
+                        "profile_image_url": "https://pbs.twimg.com/profile_images/9/same_normal.jpg"
+                    }]
+                }
+            }),
+        )
+        .png(shared_avatar, 96, 96);
+    let cache = MemoryCache::default();
+    let clock = FixedClock(1_000_000);
+    let mut opts = opts_with_key();
+    opts.media = true;
+    opts.dpr = 2.0;
+    let first = block_on(resolve(
+        "https://x.com/same/status/800",
+        opts.clone(),
+        &host,
+        Some(&PublicLookup),
+        Some(&cache),
+        Some(&clock),
+    ))
+    .unwrap();
+    assert!(first.post.author.avatar.is_some());
+    assert!(first.post.quote.as_ref().unwrap().author.avatar.is_some());
+    let avatar_hits = host
+        .requested_urls()
+        .iter()
+        .filter(|u| u.as_str() == shared_avatar)
+        .count();
+    assert_eq!(avatar_hits, 1, "shared avatar should only be fetched once");
+
+    // Second resolve hits the image cache with zero additional avatar fetches.
+    let before = host.requests().len();
+    let second = block_on(resolve(
+        "https://x.com/same/status/800",
+        opts,
+        &host,
+        Some(&PublicLookup),
+        Some(&cache),
+        Some(&clock),
+    ))
+    .unwrap();
+    assert_eq!(first.post.author.avatar, second.post.author.avatar);
+    assert_eq!(
+        host.requests().len() - before,
+        1,
+        "only the API call should repeat; avatar comes from cache"
+    );
+}
+
+#[test]
+fn waves_and_inflight_robots_execute_concurrently() {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    type PendingFetch = (
+        String,
+        std::sync::Arc<Mutex<Option<Response>>>,
+        Option<Waker>,
+    );
+
+    struct ManualHost {
+        routes: BTreeMap<String, Response>,
+        pending: RefCell<VecDeque<PendingFetch>>,
+        counts: RefCell<BTreeMap<String, usize>>,
+        max_inflight: Cell<usize>,
+    }
+
+    struct ManualFut<'a> {
+        host: &'a ManualHost,
+        url: String,
+        slot: Option<std::sync::Arc<Mutex<Option<Response>>>>,
+    }
+
+    impl Future for ManualFut<'_> {
+        type Output = Result<Response, FetchError>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+            if let Some(slot) = &self.slot {
+                if let Some(resp) = slot.lock().unwrap().take() {
+                    return Poll::Ready(Ok(resp));
+                }
+                for entry in self.host.pending.borrow_mut().iter_mut() {
+                    if std::sync::Arc::ptr_eq(&entry.1, slot) {
+                        entry.2 = Some(cx.waker().clone());
+                    }
+                }
+                return Poll::Pending;
+            }
+            *self
+                .host
+                .counts
+                .borrow_mut()
+                .entry(self.url.clone())
+                .or_insert(0) += 1;
+            let slot = std::sync::Arc::new(Mutex::new(None));
+            self.host.pending.borrow_mut().push_back((
+                self.url.clone(),
+                std::sync::Arc::clone(&slot),
+                Some(cx.waker().clone()),
+            ));
+            let len = self.host.pending.borrow().len();
+            self.host
+                .max_inflight
+                .set(self.host.max_inflight.get().max(len));
+            self.slot = Some(slot);
+            Poll::Pending
+        }
+    }
+
+    impl Fetch for ManualHost {
+        fn fetch(&self, request: Request) -> impl Future<Output = Result<Response, FetchError>> {
+            ManualFut {
+                host: self,
+                url: request.url,
+                slot: None,
+            }
+        }
+    }
+
+    let rec = Recorder::new()
+        .robots("https://example.com", "")
+        .html(
+            "https://example.com/1",
+            r#"<meta name="twitter:card" content="summary"><meta name="twitter:title" content="One">"#,
+        )
+        .html(
+            "https://example.com/2",
+            r#"<meta name="twitter:card" content="summary"><meta name="twitter:title" content="Two">"#,
+        );
+    let host = ManualHost {
+        routes: rec.routes,
+        pending: RefCell::new(VecDeque::new()),
+        counts: RefCell::new(BTreeMap::new()),
+        max_inflight: Cell::new(0),
+    };
+
+    let waker = Waker::from(Arc::new(NoopWaker));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = Box::pin(resolve(
+        "https://example.com/1 and https://example.com/2",
+        Options::default(),
+        &host,
+        None::<&PublicLookup>,
+        None::<&MemoryCache>,
+        None::<&FixedClock>,
+    ));
+    let mut result = None;
+    for _ in 0..20 {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => {
+                result = Some(res);
+                break;
+            }
+            Poll::Pending => {
+                let batch: Vec<_> = host.pending.borrow_mut().drain(..).collect();
+                assert!(!batch.is_empty(), "stalled with nothing in flight");
+                for (url, slot, w) in batch {
+                    let resp = host.routes.get(&url).cloned().unwrap();
+                    *slot.lock().unwrap() = Some(resp);
+                    if let Some(w) = w {
+                        w.wake();
+                    }
+                }
+            }
+        }
+    }
+    let resolved = result.expect("finished").unwrap();
+    assert_eq!(resolved.links.len(), 2);
+    // Both links share one origin: `robots.txt` was fetched only once, and then
+    // both pages went out together (max_inflight == 2).
+    assert_eq!(host.counts.borrow()["https://example.com/robots.txt"], 1);
+    assert_eq!(host.max_inflight.get(), 2);
 }

@@ -283,6 +283,99 @@ async function startFixture() {
   const server = createServer((request, response) => {
     const parsed = new URL(request.url, "http://fixture");
     const path = parsed.pathname;
+    if (path.startsWith("/2/tweets/")) {
+      if (request.headers.authorization !== "Bearer parity-token") {
+        response.writeHead(401, { "content-type": "application/json" });
+        return response.end(JSON.stringify({ title: "Unauthorized" }));
+      }
+      const id = path.slice("/2/tweets/".length);
+      const apiMap = {
+        [POST_ID]: {
+          data: {
+            id: POST_ID,
+            text: `post ${POST_ID} https://t.co/link`,
+            created_at: "2025-11-10T14:34:56.789Z",
+            display_text_range: [0, `post ${POST_ID} https://t.co/link`.length - 18],
+            author_id: "9",
+            entities: { urls: [{ url: "https://t.co/link", display_url: "example.com/article", expanded_url: "http://fixture.example.com/article" }] },
+            public_metrics: { reply_count: 1, retweet_count: 2, quote_count: 3, like_count: 4, impression_count: 5 },
+          },
+          includes: { users: [{ id: "9", name: "Fixture", username: "fixture", verified_type: "blue", profile_image_url: "https://pbs.twimg.com/profile_images/9/abc_normal.jpg" }] },
+        },
+        [QUOTED_ID]: {
+          data: {
+            id: QUOTED_ID,
+            text: "the quoted fixture post",
+            created_at: "2025-11-10T14:34:56.789Z",
+            author_id: "9",
+            referenced_tweets: [{ type: "quoted", id: "1" }],
+            public_metrics: { reply_count: 1, retweet_count: 2, quote_count: 3, like_count: 4, impression_count: 5 },
+          },
+          includes: {
+            tweets: [{ id: "1", text: "inner", author_id: "1" }],
+            users: [
+              { id: "9", name: "Fixture", username: "fixture", verified_type: "blue", profile_image_url: "https://pbs.twimg.com/profile_images/9/abc_normal.jpg" },
+              { id: "1", name: "Inner", username: "inner" },
+            ],
+          },
+        },
+        [NESTED_INNER_ID]: {
+          data: {
+            id: NESTED_INNER_ID,
+            text: "Tesla has started the Earthworks for Project X",
+            created_at: "2025-11-09T14:53:20.000Z",
+            author_id: "24",
+            attachments: { media_keys: ["7_inner"] },
+          },
+          includes: {
+            users: [{ id: "24", name: "SERobinsonJr", username: "SERobinsonJr", profile_image_url: "http://fixture.example.com/avatar/inner_normal.jpg" }],
+            media: [{ media_key: "7_inner", type: "video", preview_image_url: "http://fixture.example.com/media/inner.jpg", width: 2560, height: 1440, duration_ms: 42500 }],
+          },
+        },
+        [NESTED_QUOTER_ID]: {
+          data: {
+            id: NESTED_QUOTER_ID,
+            text: "Tesla has officially started construction",
+            created_at: "2025-11-10T04:46:40.000Z",
+            author_id: "42",
+            attachments: { media_keys: ["3_quoter"] },
+            referenced_tweets: [{ type: "quoted", id: NESTED_INNER_ID }],
+          },
+          includes: {
+            tweets: [{ id: NESTED_INNER_ID, text: "Tesla has started the Earthworks for Project X", created_at: "2025-11-09T14:53:20.000Z", author_id: "24", attachments: { media_keys: ["7_inner"] } }],
+            users: [
+              { id: "42", name: "Quoter", username: "quoter", profile_image_url: "http://fixture.example.com/avatar/quoter_normal.jpg" },
+              { id: "24", name: "SERobinsonJr", username: "SERobinsonJr", profile_image_url: "http://fixture.example.com/avatar/inner_normal.jpg" },
+            ],
+            media: [
+              { media_key: "3_quoter", type: "photo", url: "http://fixture.example.com/media/quoter.jpg", width: 1600, height: 900 },
+              { media_key: "7_inner", type: "video", preview_image_url: "http://fixture.example.com/media/inner.jpg", width: 2560, height: 1440, duration_ms: 42500 },
+            ],
+          },
+        },
+        [NESTED_POST_ID]: {
+          data: {
+            id: NESTED_POST_ID,
+            text: "Wow https://t.co/nested",
+            created_at: "2025-11-10T14:34:56.789Z",
+            author_id: "9",
+            referenced_tweets: [{ type: "quoted", id: NESTED_QUOTER_ID }],
+            entities: { urls: [{ url: "https://t.co/nested", display_url: "x.com/someone/status…", expanded_url: `https://x.com/quoter/status/${NESTED_QUOTER_ID}` }] },
+          },
+          includes: {
+            tweets: [{ id: NESTED_QUOTER_ID, text: "Tesla has officially started construction", created_at: "2025-11-10T04:46:40.000Z", author_id: "42", attachments: { media_keys: ["3_quoter"] }, referenced_tweets: [{ type: "quoted", id: NESTED_INNER_ID }] }],
+            users: [
+              { id: "9", name: "Fixture", username: "fixture" },
+              { id: "42", name: "Quoter", username: "quoter", profile_image_url: "http://fixture.example.com/avatar/quoter_normal.jpg" },
+            ],
+            media: [{ media_key: "3_quoter", type: "photo", url: "http://fixture.example.com/media/quoter.jpg", width: 1600, height: 900 }],
+          },
+        },
+      };
+      const body = apiMap[id];
+      response.writeHead(200, { "content-type": "application/json" });
+      return response.end(JSON.stringify(body ?? { errors: [{ type: "https://api.twitter.com/2/problems/resource-not-found" }] }));
+    }
     // A media URL the resolver derived (`?format=jpg&name=small`) shares its
     // path with every variant, so the size is what tells them apart.
     if (path.startsWith("/media/")) {
@@ -371,7 +464,7 @@ async function expectRichCopy(name, input, options) {
  */
 async function checkNestedQuote(name, input, fixture) {
   const library = await rustResolver();
-  const resolved = await library.resolve(input, { media: true, width: 390, dpr: 2, allowHosts: [fixture.host, "x.com"] }, {
+  const resolved = await library.resolve(input, { apiKey: "parity-token", media: true, width: 390, dpr: 2, allowHosts: [fixture.host, "api.x.com", "x.com"] }, {
     async fetch(request) {
       const response = await fetch(request.url, {
         method: request.method ?? "GET",
@@ -785,7 +878,7 @@ async function main() {
   // fixture's own hostname all land on the fixture server, so the two
   // implementations see identical bytes (and nothing touches the network).
   const hostPattern = new RegExp(
-    `^(?:https?:)?//(?:${fixture.host}|x\.com|www\.x\.com|twitter\.com|mobile\.twitter\.com|pbs\.twimg\.com|t\.co)(?::\\d+)?`,
+    `^(?:https?:)?//(?:${fixture.host}|api\.x\.com|x\.com|www\.x\.com|twitter\.com|mobile\.twitter\.com|pbs\.twimg\.com|t\.co)(?::\\d+)?`,
     "i",
   );
   globalThis.fetch = async (input, init = {}) => {
@@ -803,7 +896,7 @@ async function main() {
   const { configureLinks } = await import(join(ROOT, "tools", "playground", "lib", "links.mjs"));
 
   const hostUrl = (path) => `http://${fixture.host}:${fixture.port}${path}`;
-  const options = { media: true, width: 390, dpr: 2, links: true, refresh: true };
+  const options = { apiKey: "parity-token", media: true, width: 390, dpr: 2, links: true, refresh: true };
 
   configureLinks({
     allowHosts: [fixture.host, "x.com", "pbs.twimg.com"],
@@ -822,20 +915,22 @@ async function main() {
     ["tiny card image", `read ${hostUrl("/tiny")}`],
     ["oversize card image", `read ${hostUrl("/big")}`],
     ["x.com self link", `read https://x.com/fixture/status/${POST_ID} for context`],
-    // The JS resolver skipped the fixture's avatar (its media pass only fetches
-    // an avatar through the CDN's own variants); the library inlines it, which is
-    // what `docs/MEDIA.md` verified live for NASA/NBA. So the avatar is the one
-    // accepted difference here, and the recorded cases below cover it for real.
-    ["video poster post", `https://x.com/fixture/status/${POST_ID}`, { allowDifference: [/hasAvatar/, /profile_images/] }],
-    ["quoted post", `https://x.com/fixture/status/${QUOTED_ID}`, { allowDifference: [/hasAvatar/, /profile_images/] }],
-    ["quote from text", `the quote case\n\nhttps://x.com/fixture/status/${QUOTED_ID}`, { allowDifference: [/hasAvatar/, /profile_images/, /quote/] }],
     ["plain text", "no links at all"],
   ];
 
   for (const [name, input, extra = {}] of fixtureCases) {
     // The library needs the fixture hosts exempted from the address guard, the
     // same seam the JS resolver has.
-    await compareCase(name, input, { ...options, allowHosts: [fixture.host, "x.com", "pbs.twimg.com"] }, { fixture, ...extra });
+    await compareCase(name, input, { ...options, allowHosts: [fixture.host, "api.x.com", "x.com", "pbs.twimg.com"] }, { fixture, ...extra });
+  }
+
+  for (const [name, input, wantText, hasQuote] of [
+    ["official API post", `https://x.com/fixture/status/${POST_ID}`, `post ${POST_ID}`, false],
+    ["official API quoted post", `https://x.com/fixture/status/${QUOTED_ID}`, "the quoted fixture post", true],
+    ["official API quote from text", `the quote case\n\nhttps://x.com/fixture/status/${QUOTED_ID}`, `the quote case\n\nhttps://x.com/fixture/status/${QUOTED_ID}`, true],
+  ]) {
+    const rust = await runRust(input, { ...options, allowHosts: [fixture.host, "api.x.com", "x.com", "pbs.twimg.com"] }, fixture);
+    check(name, rust.post.text === wantText && Boolean(rust.post.quote) === hasQuote, `${rust.post.text} / quote=${Boolean(rust.post.quote)}`);
   }
 
   await checkNestedQuote("draft quoting a post that quotes", `look\n\nhttps://x.com/i/status/${NESTED_QUOTER_ID}`, fixture);

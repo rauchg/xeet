@@ -21,11 +21,13 @@ function parseErrorBody(text) {
   }
 }
 
-async function request(path, { method = "GET", body, signal } = {}) {
+async function request(path, { method = "GET", body, headers: extra, signal } = {}) {
+  const baseHeaders = body === undefined ? {} : { "content-type": "application/json" };
+  const headers = extra ? { ...baseHeaders, ...extra } : body === undefined ? undefined : baseHeaders;
   const res = await fetch(path, {
     method,
     signal,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
   });
@@ -76,7 +78,13 @@ const real = {
     if (Number.isFinite(width) && Number.isFinite(dpr) && width > 0 && dpr > 0) {
       body.options = { width, dpr };
     }
-    return request("/api/resolve", { method: "POST", body, signal });
+    const apiKey = typeof options.apiKey === "string" ? options.apiKey.trim() : "";
+    return request("/api/resolve", {
+      method: "POST",
+      body,
+      headers: apiKey ? { "x-x-api-key": apiKey } : undefined,
+      signal,
+    });
   },
   async render(body, signal) {
     return request("/api/render", { method: "POST", body: { ...body, client: CLIENT }, signal });

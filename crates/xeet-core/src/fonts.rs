@@ -167,13 +167,29 @@ impl Deref for FontDbRef {
 /// The process-wide font set. Parsing is lazy inside each font, so a rebuild is
 /// cheap; it happens only when a lazy pack has been registered.
 pub fn db() -> FontDbRef {
+    thread_local! {
+        static LOCAL: RefCell<Option<(u64, Arc<FontDb>)>> = const { RefCell::new(None) };
+    }
+    if !DIRTY.load(Ordering::Acquire) {
+        let gen = GENERATION.load(Ordering::Acquire);
+        if let Some(cached) = LOCAL.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, db)| Arc::clone(db))
+        }) {
+            return FontDbRef(cached);
+        }
+    }
     ensure_loaded();
+    let gen = GENERATION.load(Ordering::Acquire);
     let db = DB
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .expect("the font db is built before a snapshot is handed out")
         .clone();
+    LOCAL.with(|cell| *cell.borrow_mut() = Some((gen, Arc::clone(&db))));
     FontDbRef(db)
 }
 
@@ -381,9 +397,82 @@ fn install_pack_inner(
     Ok(())
 }
 
+/// Reads and SHA-256-verifies multiple packs in parallel, then registers them.
 #[cfg(not(target_arch = "wasm32"))]
-fn install_pack(dir: &std::path::Path, name: &str, pack: &PackEntry) -> Result<(), String> {
-    install_pack_inner(dir, name, pack, false)
+fn install_packs_parallel(
+    dir: &std::path::Path,
+    items: &[(&str, &PackEntry)],
+    allow_override: bool,
+) -> Result<(), String> {
+    if items.len() <= 1 {
+        for &(name, pack) in items {
+            install_pack_inner(dir, name, pack, allow_override)?;
+        }
+        return Ok(());
+    }
+    let verified: Vec<Result<(&PackEntry, Vec<u8>), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|&(name, pack)| {
+                scope.spawn(move || {
+                    let path = dir.join(format!("{name}.bin"));
+                    let blob = std::fs::read(&path)
+                        .map_err(|e| format!("xeet: cannot read {}: {e}", path.display()))?;
+                    if blob.len() != pack.bytes {
+                        return Err(format!(
+                            "xeet: {} is {} bytes, expected {}",
+                            path.display(),
+                            blob.len(),
+                            pack.bytes
+                        ));
+                    }
+                    if !pack.sha256.is_empty() {
+                        let actual = sha256_hex(&blob);
+                        if actual != pack.sha256 {
+                            return Err(format!(
+                                "xeet: {} failed its SHA-256 check (got {}, expected {})",
+                                path.display(),
+                                &actual[..12.min(actual.len())],
+                                &pack.sha256[..12.min(pack.sha256.len())]
+                            ));
+                        }
+                    }
+                    for file in &pack.files {
+                        let end = file.offset.checked_add(file.length).ok_or_else(|| {
+                            format!("xeet: {} has an overflowing range", path.display())
+                        })?;
+                        if end > blob.len() {
+                            return Err(format!(
+                                "xeet: {} has a bad entry for {}",
+                                path.display(),
+                                file.file
+                            ));
+                        }
+                    }
+                    Ok((pack, blob))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("xeet: font pack loader panicked".to_string()))
+            })
+            .collect()
+    });
+    for result in verified {
+        let (pack, blob) = result?;
+        for file in &pack.files {
+            let slice = blob[file.offset..file.offset + file.length].to_vec();
+            if allow_override {
+                override_font(&file.file, slice)?;
+            } else {
+                register_font(&file.file, slice)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Applies explicit font overrides from `dir` (`XEET_FONT_DIR`), replacing
@@ -401,15 +490,17 @@ pub fn load_overrides_from_dir(dir: &std::path::Path) -> Result<usize, String> {
     let mut count = 0usize;
     if dir.join("packs.json").is_file() {
         let manifest = read_pack_manifest(dir)?;
-        let mut names: Vec<&String> = manifest.packs.keys().collect();
-        names.sort();
-        for name in names {
-            let pack = &manifest.packs[name];
-            if dir.join(format!("{name}.bin")).is_file() {
-                install_pack_inner(dir, name, pack, true)?;
-                count += pack.files.len();
-            }
+        let mut names: Vec<&str> = manifest.packs.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let items: Vec<(&str, &PackEntry)> = names
+            .into_iter()
+            .filter(|name| dir.join(format!("{name}.bin")).is_file())
+            .map(|name| (name, &manifest.packs[name]))
+            .collect();
+        for &(_, pack) in &items {
+            count += pack.files.len();
         }
+        install_packs_parallel(dir, &items, true)?;
     }
     for spec in FACES {
         let candidate = dir.join(spec.file);
@@ -438,6 +529,7 @@ pub fn load_packs_for_json(dir: &std::path::Path, json: &str) -> Result<Vec<&'st
         return Ok(needed);
     }
     let manifest = read_pack_manifest(dir)?;
+    let mut items = Vec::with_capacity(needed.len());
     for name in &needed {
         let pack = manifest.packs.get(*name).ok_or_else(|| {
             format!(
@@ -445,8 +537,9 @@ pub fn load_packs_for_json(dir: &std::path::Path, json: &str) -> Result<Vec<&'st
                 dir.join("packs.json").display()
             )
         })?;
-        install_pack(dir, name, pack)?;
+        items.push((*name, pack));
     }
+    install_packs_parallel(dir, &items, false)?;
     Ok(needed)
 }
 
@@ -455,15 +548,15 @@ pub fn load_packs_for_json(dir: &std::path::Path, json: &str) -> Result<Vec<&'st
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_all_packs(dir: &std::path::Path) -> Result<usize, String> {
     let manifest = read_pack_manifest(dir)?;
-    let names: Vec<String> = manifest.packs.keys().cloned().collect();
-    let mut loaded = 0;
-    for name in names {
-        let pack = &manifest.packs[&name];
-        if !pack_loaded(&name) {
-            install_pack(dir, &name, pack)?;
-            loaded += 1;
-        }
-    }
+    let mut names: Vec<&str> = manifest.packs.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    let items: Vec<(&str, &PackEntry)> = names
+        .into_iter()
+        .filter(|name| !pack_loaded(name))
+        .map(|name| (name, &manifest.packs[name]))
+        .collect();
+    let loaded = items.len();
+    install_packs_parallel(dir, &items, false)?;
     Ok(loaded)
 }
 

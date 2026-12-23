@@ -1123,6 +1123,7 @@ dependencies = [
 name = "xeet-core"
 version = "0.1.2"
 dependencies = [
+ "crc32fast",
  "harfrust",
  "icu_properties",
  "icu_segmenter",
@@ -1131,6 +1132,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "simd-adler32",
  "skrifa",
  "tiny-skia",
  "unicode-bidi",

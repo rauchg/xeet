@@ -52,7 +52,7 @@ impl Card {
 pub fn collect_meta(html: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for tag in meta_tags(html) {
-        let attrs = parse_attributes(&tag);
+        let attrs = parse_attributes(tag);
         let key = attrs
             .get("name")
             .or_else(|| attrs.get("property"))
@@ -70,16 +70,25 @@ pub fn collect_meta(html: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// The `<meta …>` tags, as raw attribute strings.
-fn meta_tags(html: &str) -> Vec<String> {
+/// The `<meta …>` tags, as raw attribute slices (zero-copy, case-insensitive).
+fn meta_tags(html: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let lower = html.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = html.as_bytes();
     let mut index = 0;
-    while let Some(found) = lower[index..].find("<meta") {
-        let start = index + found;
-        // `<metadata>` is not a `<meta>` tag.
+    while index + 5 <= bytes.len() {
+        let Some(rel) = html[index..].find('<') else {
+            break;
+        };
+        let start = index + rel;
         let after = start + 5;
+        if after > bytes.len() {
+            break;
+        }
+        if !bytes[start + 1..after].eq_ignore_ascii_case(b"meta") {
+            index = start + 1;
+            continue;
+        }
+        // `<metadata>` is not a `<meta>` tag.
         let is_tag = bytes
             .get(after)
             .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
@@ -88,9 +97,9 @@ fn meta_tags(html: &str) -> Vec<String> {
             index = after;
             continue;
         }
-        match lower[after..].find('>') {
+        match html[after..].find('>') {
             Some(end) => {
-                out.push(html[after..after + end].to_string());
+                out.push(&html[after..after + end]);
                 index = after + end + 1;
             }
             None => break,
@@ -159,6 +168,9 @@ pub fn parse_attributes(text: &str) -> BTreeMap<String, String> {
 /// `&amp;` and friends, decoded: an image URL in markup is not a URL with `&amp;`
 /// in it.
 pub fn decode_entities(text: &str) -> String {
+    if !text.as_bytes().contains(&b'&') {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(index) = rest.find('&') {
@@ -311,9 +323,9 @@ pub fn meta_refresh_target(
     html: &str,
     base: &crate::urlsafety::Url,
 ) -> Option<crate::urlsafety::Url> {
-    let head: String = html.chars().take(16 * 1024).collect();
-    for tag in meta_tags(&head) {
-        let attrs = parse_attributes(&tag);
+    let limit = html.floor_char_boundary(16 * 1024);
+    for tag in meta_tags(&html[..limit]) {
+        let attrs = parse_attributes(tag);
         let is_refresh = attrs
             .get("http-equiv")
             .map(|value| value.eq_ignore_ascii_case("refresh"))

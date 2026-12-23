@@ -71,13 +71,19 @@ impl JsHost {
         })
     }
 
-    fn call(&self, function: &Function, arguments: &[JsValue]) -> Result<JsValue, String> {
-        function
-            .apply(
-                &JsValue::NULL,
-                &js_sys::Array::from_iter(arguments.iter().cloned()),
-            )
-            .map_err(describe)
+    async fn call_async_raw(
+        &self,
+        function: &Function,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsValue> {
+        let value = function.apply(
+            &JsValue::NULL,
+            &js_sys::Array::from_iter(arguments.iter().cloned()),
+        )?;
+        match value.dyn_into::<Promise>() {
+            Ok(promise) => JsFuture::from(promise).await,
+            Err(non_promise) => Ok(non_promise),
+        }
     }
 
     async fn call_async(
@@ -85,11 +91,9 @@ impl JsHost {
         function: &Function,
         arguments: &[JsValue],
     ) -> Result<JsValue, String> {
-        let value = self.call(function, arguments)?;
-        let promise: Promise = value
-            .dyn_into()
-            .map_err(|_| "the host function did not return a promise".to_string())?;
-        JsFuture::from(promise).await.map_err(describe)
+        self.call_async_raw(function, arguments)
+            .await
+            .map_err(describe)
     }
 }
 
@@ -148,10 +152,20 @@ impl Fetch for JsHost {
         debug_assert_eq!(request.method, Method::Get);
         debug_assert_eq!(request.redirect, Redirect::Manual);
 
-        let response = self
-            .call_async(&self.fetch, &[object.into()])
-            .await
-            .map_err(FetchError::Transport)?;
+        let response = match self.call_async_raw(&self.fetch, &[object.into()]).await {
+            Ok(response) => response,
+            Err(rejection) => {
+                if let Some(blocked) = string_field(&rejection, "blocked") {
+                    return Err(FetchError::Blocked(blocked));
+                }
+                if let Some(name) = string_field(&rejection, "name") {
+                    if name == "TimeoutError" || name == "AbortError" {
+                        return Err(FetchError::Timeout);
+                    }
+                }
+                return Err(FetchError::Transport(describe(rejection)));
+            }
+        };
         // A host may signal a refusal by throwing `{blocked: "..."}`.
         if let Some(blocked) = string_field(&response, "blocked") {
             return Err(FetchError::Blocked(blocked));

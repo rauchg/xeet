@@ -1,924 +1,1113 @@
-//! An X post page (or payload) → `model::Post`.
+//! Official X API v2 (`GET /2/tweets/{id}` and `GET /2/tweets?ids=…`) → `model::Post`.
 //!
-//! This is a port of `tools/ship/corpus-post.mjs`'s `payloadToPost` and
-//! `tools/oracle/samples.mjs`'s `extractTweets`, which is what the playground's
-//! `resolve.mjs` has always done: fetch `https://x.com/i/status/<id>` **logged
-//! out with a browser user agent**, and read the payloads the server render
-//! embeds in the HTML. There is no API, no session, no GraphQL call: the page's
-//! own JSON is the source, which is why a captured page and a live fetch produce
-//! the same post (`docs/E2E.md`).
+//! Replaces the deprecated logged-out `x.com` SSR HTML scraping. Every X post
+//! lookup goes to `https://api.x.com/2/tweets` with an `Authorization: Bearer`
+//! token supplied by the caller (`Options::api_key`), requesting all fields and
+//! expansions needed to populate [`Post`]:
 //!
-//! The details that matter, and why (each is in the converter's own docs):
+//! - `expansions`: `attachments.media_keys`, `attachments.media_source_tweet`,
+//!   `attachments.poll_ids`, `author_id`, `in_reply_to_user_id`,
+//!   `referenced_tweets.id`, `referenced_tweets.id.attachments.media_keys`,
+//!   `referenced_tweets.id.author_id`.
+//! - `tweet.fields`: `attachments`, `author_id`, `created_at`,
+//!   `display_text_range`, `entities`, `in_reply_to_user_id`, `note_tweet`,
+//!   `public_metrics`, `referenced_tweets`.
+//! - `user.fields`: `affiliation`, `name`, `pinned_tweet_id`,
+//!   `profile_image_url`, `protected`, `username`, `verified`, `verified_type`.
+//! - `media.fields`: `alt_text`, `duration_ms`, `height`, `preview_image_url`,
+//!   `type`, `url`, `width`.
+//! - `poll.fields`: `duration_minutes`, `end_datetime`, `options`,
+//!   `voting_status`.
 //!
-//! - `display_text_range` indexes **code points** in the compact logged-out
-//!   payload, so the slice is by `char`, not UTF-16 or bytes.
-//! - The payload is escaped JSON inside a JSON string; `&amp;` in a post's text
-//!   is markup, so entities are decoded once.
-//! - `longPostBody` is the body X's server put in the cell; `longPost` says
-//!   whether the cell draws the inline affordance. A note exists for short posts
-//!   too, and `is_expandable` alone does not distinguish them — whether the
-//!   server cut the body does.
-//! - `reposts` is retweets **plus** quotes: X prints one number.
-//! - Reply-ness is server state: a payload with `reply_to_results` hides its
-//!   leading mentions, a plain post keeps them.
-//! - **Two quote levels.** X's nested quote preview (`nested-quote-preview-SIs_tkfq`)
-//!   draws the quoted post's own quoted post, and no further: `quote.quote` is
-//!   filled, `quote.quote.quote` is dropped. Each level arrives in *two* slots —
-//!   `quoted_tweet_results` and `nested_quoted_tweet_results` — and only one of
-//!   them is the real copy: at the second level `quoted_tweet_results` is a
-//!   six-key stub (`id`, `rest_id`, `__typename`) while
-//!   `nested_quoted_tweet_results` carries the text and media. All five
-//!   two-level quotes in the corpus have that shape (`elonmusk.html`
-//!   `2119812607117062451`, `NBA.html`, `binance.html`, `text-karpathy.html`,
-//!   `text-levelsio.html`), so the resolver takes the richer of the two.
-//! - A pinned post's payload is wrapped in a timeline entry whose
-//!   `socialContext.context_type` is `Pin` (not `Pinned`); the tweet object does
-//!   not carry it.
+//! Key mapping details:
+//!
+//! - `display_text_range` and `entities` offsets are zero-based **code-point**
+//!   indices in X API v2, and text is HTML-entity escaped (`&amp;`, `&lt;`,
+//!   `&gt;`), so it is decoded once via [`well_formed`].
+//! - Long posts (>280 chars) carry their full body in `note_tweet.text` while
+//!   `text` holds the server's truncated preview (`long_post_body`).
+//! - `reposts` is `retweet_count + quote_count` (X displays one combined number).
+//! - X API v2 expands referenced posts one hop deep. For depth-2 nested quotes
+//!   (`post.quote.quote`), missing `media_source_tweet` authors, or polls on
+//!   quoted posts, [`build_post`] collects the missing tweet IDs so the resolver
+//!   can fetch them in one batched `GET /2/tweets?ids=…` call in parallel with
+//!   wave-1 media and link fetches.
+//! - X API v2's `user.fields` does not expose `profile_image_shape` or photo
+//!   user tags (`media_tags`); verified `business` organizations map to
+//!   `square_avatar = true`.
 
-use serde_json::Value;
-use xeet_core::model::{Author, Counts, Media, MediaKind, Post, SocialContext, Verified};
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+use xeet_core::model::{
+    Affiliate, Author, Counts, LinkMeta, Media, MediaKind, Poll, Post, Verified,
+};
+
+use crate::Slot;
+
+/// Official X API v2 host. Auth headers are only ever sent to this origin.
+pub const X_API_BASE: &str = "https://api.x.com";
+
+pub const X_API_EXPANSIONS: &str = "attachments.media_keys,attachments.media_source_tweet,attachments.poll_ids,author_id,in_reply_to_user_id,referenced_tweets.id,referenced_tweets.id.attachments.media_keys,referenced_tweets.id.author_id";
+pub const X_API_TWEET_FIELDS: &str = "attachments,author_id,created_at,display_text_range,entities,in_reply_to_user_id,note_tweet,public_metrics,referenced_tweets";
+pub const X_API_USER_FIELDS: &str =
+    "affiliation,name,pinned_tweet_id,profile_image_url,protected,username,verified,verified_type";
+pub const X_API_MEDIA_FIELDS: &str = "alt_text,duration_ms,height,preview_image_url,type,url,width";
+pub const X_API_POLL_FIELDS: &str = "duration_minutes,end_datetime,options,voting_status";
+
+/// Query string shared by single and batched tweet lookups.
+pub const X_API_QUERY: &str = concat!(
+    "expansions=attachments.media_keys,attachments.media_source_tweet,attachments.poll_ids,author_id,in_reply_to_user_id,referenced_tweets.id,referenced_tweets.id.attachments.media_keys,referenced_tweets.id.author_id",
+    "&tweet.fields=attachments,author_id,created_at,display_text_range,entities,in_reply_to_user_id,note_tweet,public_metrics,referenced_tweets",
+    "&user.fields=affiliation,name,pinned_tweet_id,profile_image_url,protected,username,verified,verified_type",
+    "&media.fields=alt_text,duration_ms,height,preview_image_url,type,url,width",
+    "&poll.fields=duration_minutes,end_datetime,options,voting_status",
+);
 
 /// How many quote levels a post carries: `post.quote` and `post.quote.quote`.
 ///
-/// Two, because that is what X draws (`nested-quote-preview-SIs_tkfq` shows the
-/// quoted post's quote as a compact row — 16 px avatar, one 64×64 thumbnail —
-/// and stops), and because it is the renderer's own cap:
-/// `limits::Limits::max_quote_depth` is 2 and `post.quote.quote.quote` is a
-/// validation error. A third level is dropped rather than modeled.
-///
-/// [`resolve`](crate::resolve) passes the limit it was given, so a caller that
-/// raises `Options::limits` gets a deeper tree; this constant is what
-/// [`payload_to_post`] uses on its own.
+/// Matches `xeet_core::limits::Limits::max_quote_depth` (2); a third level is
+/// dropped rather than modeled.
 pub const QUOTE_DEPTH: usize = 2;
 
-/// One payload that looks like a post (`__typename: "Tweet"`, `details`,
-/// `rest_id`).
-pub fn extract_payloads(html: &str) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for candidate in quoted_strings_containing(html, "full_text") {
-        // The HTML holds `"<escaped JSON>"`; decode the JSON string, then parse
-        // the JSON inside it.
-        let decoded = match serde_json::from_str::<String>(&format!("\"{candidate}\"")) {
-            Ok(decoded) => decoded,
-            Err(_) => continue,
-        };
-        let value: Value = match serde_json::from_str(&decoded) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let mut found = Vec::new();
-        walk_tweets(&value, &mut found);
-        for tweet in found {
-            let id = tweet
-                .get("rest_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if id.is_empty() {
-                continue;
-            }
-            // A page embeds the same post more than once — as the post itself,
-            // as a *stub* inside someone's `quoted_tweet_results` (six keys: id,
-            // rest_id, __typename), and as the slim client-extension fragment X
-            // ships in a later SSR chunk (same `full_text`, same media, but a
-            // `user_results` with no `profile_image_shape` and no affiliation
-            // label — the very fields a cell draws). The richest copy is the
-            // real one; a strictly richer one replaces it, and whatever the
-            // winner lacks is filled in from the loser, so neither text nor user
-            // metadata is ever lost.
-            match seen.get(&id) {
-                Some(index) => {
-                    if richness(&tweet) > richness(&out[*index]) {
-                        let mut winner = std::mem::replace(&mut out[*index], Value::Null);
-                        merge_missing(&mut winner, &tweet);
-                        out[*index] = winner;
-                    } else {
-                        merge_missing(&mut out[*index], &tweet);
-                    }
-                }
-                None => {
-                    seen.insert(id, out.len());
-                    out.push(tweet);
-                }
-            }
+/// Official X API v2 URL for a single post ID.
+pub fn api_tweet_url(id: &str) -> String {
+    format!("{X_API_BASE}/2/tweets/{id}?{X_API_QUERY}")
+}
+
+/// Official X API v2 URL for a batch of post IDs (up to 100).
+pub fn api_tweets_url(ids: &[&str]) -> String {
+    format!("{X_API_BASE}/2/tweets?ids={}&{X_API_QUERY}", ids.join(","))
+}
+
+// ---------------------------------------------------------------------------
+// X API v2 wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiResponse {
+    pub data: Option<ApiTweet>,
+    #[serde(default)]
+    pub includes: Option<ApiIncludes>,
+    #[serde(default)]
+    pub errors: Vec<ApiError>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiBatchResponse {
+    #[serde(default)]
+    pub data: Vec<ApiTweet>,
+    #[serde(default)]
+    pub includes: Option<ApiIncludes>,
+    #[serde(default)]
+    pub errors: Vec<ApiError>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiIncludes {
+    #[serde(default)]
+    pub tweets: Vec<ApiTweet>,
+    #[serde(default)]
+    pub users: Vec<ApiUser>,
+    #[serde(default)]
+    pub media: Vec<ApiMedia>,
+    #[serde(default)]
+    pub polls: Vec<ApiPoll>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiError {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiTweet {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub display_text_range: Option<Vec<i64>>,
+    #[serde(default)]
+    pub in_reply_to_user_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<ApiAttachments>,
+    #[serde(default)]
+    pub referenced_tweets: Vec<ApiReferencedTweet>,
+    #[serde(default)]
+    pub entities: Option<ApiEntities>,
+    #[serde(default)]
+    pub note_tweet: Option<ApiNoteTweet>,
+    #[serde(default)]
+    pub public_metrics: Option<ApiPublicMetrics>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiAttachments {
+    #[serde(default)]
+    pub media_keys: Vec<String>,
+    #[serde(default)]
+    pub poll_ids: Vec<String>,
+    #[serde(default)]
+    pub media_source_tweet_id: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiReferencedTweet {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiNoteTweet {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub entities: Option<ApiEntities>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiEntities {
+    #[serde(default)]
+    pub urls: Vec<ApiUrlEntity>,
+    #[serde(default)]
+    pub mentions: Vec<ApiMentionEntity>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiUrlEntity {
+    #[serde(default)]
+    pub start: Option<usize>,
+    #[serde(default)]
+    pub end: Option<usize>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub expanded_url: Option<String>,
+    #[serde(default)]
+    pub display_url: Option<String>,
+    #[serde(default)]
+    pub unwound_url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub images: Vec<ApiUrlImage>,
+    #[serde(default)]
+    pub media_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiUrlImage {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiMentionEntity {
+    #[serde(default)]
+    pub start: Option<usize>,
+    #[serde(default)]
+    pub end: Option<usize>,
+    #[serde(default)]
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiPublicMetrics {
+    #[serde(default)]
+    pub reply_count: u64,
+    #[serde(default)]
+    pub retweet_count: u64,
+    #[serde(default)]
+    pub quote_count: u64,
+    #[serde(default)]
+    pub like_count: u64,
+    #[serde(default)]
+    pub impression_count: u64,
+    #[serde(default)]
+    pub bookmark_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiUser {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub profile_image_url: Option<String>,
+    #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub verified_type: Option<String>,
+    #[serde(default)]
+    pub pinned_tweet_id: Option<String>,
+    #[serde(default)]
+    pub affiliation: Option<ApiAffiliation>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiAffiliation {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub badge_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiMedia {
+    pub media_key: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub preview_image_url: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration_ms: Option<f64>,
+    #[serde(default)]
+    pub alt_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiPoll {
+    pub id: String,
+    #[serde(default)]
+    pub options: Vec<ApiPollOption>,
+    #[serde(default)]
+    pub duration_minutes: Option<u64>,
+    #[serde(default)]
+    pub end_datetime: Option<String>,
+    #[serde(default)]
+    pub voting_status: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiPollOption {
+    #[serde(default)]
+    pub position: u32,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub votes: u64,
+}
+
+/// Maps from one or more merged X API v2 responses, keyed by ID.
+#[derive(Clone, Debug, Default)]
+pub struct ApiStore {
+    pub tweets: BTreeMap<String, ApiTweet>,
+    pub users: BTreeMap<String, ApiUser>,
+    pub media: BTreeMap<String, ApiMedia>,
+    pub polls: BTreeMap<String, ApiPoll>,
+}
+
+impl ApiStore {
+    pub fn insert_tweet(&mut self, tweet: ApiTweet) {
+        self.tweets.insert(tweet.id.clone(), tweet);
+    }
+
+    pub fn merge_includes(&mut self, includes: ApiIncludes) {
+        for tweet in includes.tweets {
+            self.tweets.insert(tweet.id.clone(), tweet);
+        }
+        for user in includes.users {
+            self.users.insert(user.id.clone(), user);
+        }
+        for item in includes.media {
+            self.media.insert(item.media_key.clone(), item);
+        }
+        for poll in includes.polls {
+            self.polls.insert(poll.id.clone(), poll);
         }
     }
-    out
+
+    pub fn tweet(&self, id: &str) -> Option<&ApiTweet> {
+        self.tweets.get(id)
+    }
+
+    pub fn user(&self, id: &str) -> Option<&ApiUser> {
+        self.users.get(id)
+    }
+
+    pub fn media(&self, key: &str) -> Option<&ApiMedia> {
+        self.media.get(key)
+    }
+
+    pub fn poll(&self, id: &str) -> Option<&ApiPoll> {
+        self.polls.get(id)
+    }
 }
 
-/// The ids of posts whose timeline entry says `Pin`, from a captured page.
-///
-/// The marker is `\"context_type\":\"Pin\"`; the first `rest_id` within 800
-/// characters is the post it belongs to.
-pub fn pinned_ids(html: &str) -> Vec<String> {
-    let marker = "\\\"context_type\\\":\\\"Pin\\\"";
-    let mut ids = Vec::new();
-    let mut from = 0;
-    while let Some(at) = html[from..].find(marker) {
-        let start = from + at + marker.len();
-        from = start;
-        let window: String = html[start..].chars().take(800).collect();
-        if let Some(id) = first_rest_id(&window) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+/// Classifies an X API v2 error array when `data` is absent.
+pub fn api_error_status(errors: &[ApiError], id: &str) -> (&'static str, String) {
+    for error in errors {
+        let kind = error.kind.as_deref().unwrap_or("");
+        let detail = error
+            .detail
+            .as_deref()
+            .or(error.message.as_deref())
+            .or(error.title.as_deref())
+            .unwrap_or("post could not be retrieved")
+            .to_string();
+        if kind.ends_with("/resource-not-found") || kind.ends_with("/resource-unavailable") {
+            return ("not_found", detail);
+        }
+        if kind.ends_with("/not-authorized-for-resource") {
+            return ("forbidden", detail);
+        }
+        if kind.ends_with("/invalid-request") {
+            return ("bad_request", detail);
         }
     }
-    ids
+    if let Some(first) = errors.first() {
+        let detail = first
+            .detail
+            .as_deref()
+            .or(first.message.as_deref())
+            .or(first.title.as_deref())
+            .unwrap_or("post not found")
+            .to_string();
+        return ("not_found", detail);
+    }
+    (
+        "not_found",
+        format!("post {id} was not returned by the X API (deleted or unavailable)"),
+    )
 }
 
-/// `"appVersion":"<hex>"` from a page, the client version the payload came from.
-pub fn app_version(html: &str) -> Option<String> {
-    let index = html.find("\"appVersion\":\"")?;
-    let rest = &html[index + "\"appVersion\":\"".len()..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+// ---------------------------------------------------------------------------
+// Conversion from ApiStore → Post + media descriptors + link metadata
+// ---------------------------------------------------------------------------
+
+/// Image URLs for one slot (`Post`, `Quote`, or `QuoteQuote`).
+#[derive(Clone, Debug)]
+pub(crate) struct SlotMedia {
+    pub slot: Slot,
+    /// Filtered media items (width > 0 && height > 0), matching `post.media` indices.
+    pub items: Vec<MediaItemPlan>,
+    pub avatar_url: Option<String>,
+    pub badge_url: Option<String>,
 }
 
-fn first_rest_id(text: &str) -> Option<String> {
-    let marker = "\\\"rest_id\\\":\\\"";
-    let index = text.find(marker)?;
-    let rest = &text[index + marker.len()..];
-    let end = rest.find("\\\"")?;
-    let id = &rest[..end];
-    if id.chars().all(|c| c.is_ascii_digit()) {
-        Some(id.to_string())
-    } else {
-        None
-    }
+/// One media item's base URL and optional source-author avatar URL.
+#[derive(Clone, Debug)]
+pub(crate) struct MediaItemPlan {
+    pub base_url: Option<String>,
+    pub source_avatar_url: Option<String>,
 }
 
-/// Every quoted JSON string in `html` that contains `needle`, with its escapes
-/// intact (the caller decodes it).
-fn quoted_strings_containing(html: &str, needle: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = html.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'"' {
-            index += 1;
-            continue;
-        }
-        let start = index + 1;
-        let mut end = start;
-        let mut escaped = false;
-        while end < bytes.len() {
-            match bytes[end] {
-                b'\\' if !escaped => {
-                    escaped = true;
-                    end += 1;
-                    continue;
-                }
-                b'"' if !escaped => break,
-                _ => escaped = false,
-            }
-            end += 1;
-        }
-        if end >= bytes.len() {
-            break;
-        }
-        if let Some(candidate) = html.get(start..end) {
-            if candidate.contains(needle) {
-                out.push(candidate.to_string());
-            }
-        }
-        index = end + 1;
-    }
-    out
+/// Extra URL metadata supplied directly by X API v2 `entities.urls`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ApiLinkInfo {
+    /// Preferred target to crawl (skips `t.co` redirect + `t.co/robots.txt`).
+    pub target_url: String,
+    pub display_url: Option<String>,
+    pub image_url: Option<String>,
 }
 
-fn walk_tweets(value: &Value, out: &mut Vec<Value>) {
-    match value {
-        Value::Object(map) => {
-            let is_tweet = map.get("__typename").and_then(Value::as_str) == Some("Tweet")
-                && map.get("rest_id").and_then(Value::as_str).is_some()
-                && map
-                    .get("details")
-                    .and_then(|details| details.get("full_text"))
-                    .map(|text| !text.is_null())
-                    .unwrap_or(false);
-            if is_tweet {
-                out.push(value.clone());
-            }
-            for child in map.values() {
-                walk_tweets(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                walk_tweets(item, out);
-            }
-        }
-        _ => {}
-    }
+/// The post built from [`ApiStore`], along with its media descriptors, link
+/// targets, and any referenced tweet IDs that need a batched follow-up fetch.
+pub(crate) struct BuiltPost {
+    pub post: Post,
+    pub pinned: bool,
+    pub media_slots: Vec<SlotMedia>,
+    pub link_info: BTreeMap<String, ApiLinkInfo>,
+    pub missing_tweet_ids: Vec<String>,
 }
 
-/// The quoted post's payload: whichever of X's two slots carries the real copy.
-///
-/// At the first level it is `quoted_tweet_results`; at the second level X puts a
-/// six-key stub there and the post itself in `nested_quoted_tweet_results`
-/// (see the module docs). Ties go to `quoted_tweet_results`, the canonical slot.
-pub fn quote_payload(tweet: &serde_json::Value) -> Option<&serde_json::Value> {
-    let quoted = tweet.pointer("/quoted_tweet_results/result");
-    let nested = tweet.pointer("/nested_quoted_tweet_results/result");
-    match (quoted, nested) {
-        (Some(quoted), Some(nested)) => Some(if richness(nested) > richness(quoted) {
-            nested
-        } else {
-            quoted
-        }),
-        (Some(quoted), None) => Some(quoted),
-        (None, Some(nested)) => Some(nested),
-        (None, None) => None,
-    }
+/// Result of extracting one `/status/<id>/video|photo/<N>` item from the API.
+pub(crate) struct ApiMediaAttach {
+    pub media: Media,
+    pub base_url: Option<String>,
+    pub source_avatar_url: Option<String>,
 }
 
-/// How much a payload actually says: its text, its media, **and the author
-/// metadata a cell draws**.
-///
-/// The user fields are not decoration. X's detail pages ship the same post in
-/// several SSR chunks, and the client-extension fragment repeats the `full_text`
-/// and the media verbatim while dropping `profile_image_shape` and
-/// `identity_profile_labels_highlighted_label` — `@cursor_ai`'s page
-/// (`2118458629091426304`) has three copies, the middle one slim in exactly those
-/// fields. Scoring only text and media ties them, and a later tie used to
-/// overwrite the real copy, which is why the playground showed a round avatar
-/// with no gold badge for a square business account.
-///
-/// The weights put a copy that can draw the author above one that cannot, while
-/// still preferring more text and more media among copies that both can.
-fn richness(payload: &serde_json::Value) -> usize {
-    let text = payload
-        .pointer("/details/full_text")
-        .and_then(serde_json::Value::as_str)
-        .map(|text| text.chars().count())
-        .unwrap_or(0);
-    let note = payload
-        .pointer("/note_tweet/note_tweet_results/result/text")
-        .and_then(serde_json::Value::as_str)
-        .map(|text| text.chars().count())
-        .unwrap_or(0);
-    let media = payload
-        .get("media_entities2")
-        .and_then(serde_json::Value::as_array)
-        .map(|media| media.len())
-        .unwrap_or(0);
-    // One image is worth more than a short sentence: a stub with neither is 0.
-    let mut score = text + note + media * 64;
-    let user = payload.pointer("/core/user_results/result");
-    let has = |value: Option<&serde_json::Value>| {
-        value
-            .map(|value| {
-                !value.is_null()
-                    && value
-                        .as_object()
-                        .map(|object| !object.is_empty())
-                        .unwrap_or(true)
-            })
-            .unwrap_or(false)
-    };
-    if has(payload.get("profile_image_shape"))
-        || has(user.and_then(|user| user.get("profile_image_shape")))
-    {
-        score += 512;
-    }
-    if has(user.and_then(|user| {
-        user.pointer("/identity_profile_labels_highlighted_label/label/description")
-    })) {
-        score += 512;
-    }
-    if has(user.and_then(|user| user.pointer("/avatar/image_url"))) {
-        score += 256;
-    }
-    if has(user.and_then(|user| user.get("verification"))) {
-        score += 256;
-    }
-    if has(user.and_then(|user| user.get("core"))) {
-        score += 256;
-    }
-    if has(payload.get("counts")) {
-        score += 128;
-    }
-    score
-}
-
-/// Fills what `into` lacks from `from`: the author object
-/// (`core.user_results.result`) and the post's own `profile_image_shape`.
-///
-/// The copies of a post on one page are the same post, so this never invents a
-/// value — it only repairs one that a slim chunk dropped. Objects merge one level
-/// deep, which is where the differences are (`core`, `avatar`, `verification`,
-/// `identity_profile_labels_highlighted_label`).
-fn merge_missing(into: &mut serde_json::Value, from: &serde_json::Value) {
-    if into.is_null() {
-        *into = from.clone();
-        return;
-    }
-    let Some(source) = from.as_object() else {
-        return;
-    };
-    let Some(target) = into.as_object_mut() else {
-        return;
-    };
-    // The square-avatar flag sits on the tweet itself on some pages and inside
-    // the author on others; either way the resolver reads both.
-    if target.get("profile_image_shape").is_none() {
-        if let Some(value) = source.get("profile_image_shape") {
-            target.insert("profile_image_shape".to_string(), value.clone());
-        }
-    }
-    let Some(source_user) = source
-        .get("core")
-        .and_then(|core| core.pointer("/user_results/result"))
-        .and_then(serde_json::Value::as_object)
-    else {
-        return;
-    };
-    let user = user_mut(into);
-    for (key, value) in source_user {
-        match user.get_mut(key) {
-            None => {
-                user.insert(key.clone(), value.clone());
-            }
-            Some(existing) => fill_missing(existing, value),
-        }
-    }
-}
-
-/// Copies into `into` every field `from` has and `into` lacks, at any depth. A
-/// slim copy can keep `identity_profile_labels_highlighted_label.label` (the
-/// name) and drop `label.badge.url`; a one-level merge kept the name and lost
-/// the badge, which drew an empty square next to a quoted author. Scalars both
-/// copies have stay as the kept copy wrote them.
-fn fill_missing(into: &mut serde_json::Value, from: &serde_json::Value) {
-    if into.is_null() {
-        *into = from.clone();
-        return;
-    }
-    let (Some(target), Some(source)) = (into.as_object_mut(), from.as_object()) else {
-        return;
-    };
-    for (key, value) in source {
-        match target.get_mut(key) {
-            None => {
-                target.insert(key.clone(), value.clone());
-            }
-            Some(existing) => fill_missing(existing, value),
-        }
-    }
-}
-
-/// `value` as an object, replacing anything else with an empty one.
-fn as_object_mut_or_new(
-    value: &mut serde_json::Value,
-) -> &mut serde_json::Map<String, serde_json::Value> {
-    if !value.is_object() {
-        *value = serde_json::Value::Object(serde_json::Map::new());
-    }
-    match value {
-        serde_json::Value::Object(map) => map,
-        _ => unreachable!("just made it an object"),
-    }
-}
-
-/// The author object of a tweet payload, created if a slim copy omitted it.
-fn user_mut(tweet: &mut serde_json::Value) -> &mut serde_json::Map<String, serde_json::Value> {
-    let empty = || serde_json::Value::Object(serde_json::Map::new());
-    let core = as_object_mut_or_new(tweet)
-        .entry("core")
-        .or_insert_with(empty);
-    let user_results = as_object_mut_or_new(core)
-        .entry("user_results")
-        .or_insert_with(empty);
-    let result = as_object_mut_or_new(user_results)
-        .entry("result")
-        .or_insert_with(empty);
-    as_object_mut_or_new(result)
-}
-
-/// Converts one payload into a `Post`.
-///
-/// `now` is the reference time for relative timestamps (as an ISO 8601 string);
-/// `app_version` lets `rules` pick the behavior of the client that rendered the
-/// page (SPEC.md §5).
-pub fn payload_to_post(tweet: &Value, now: Option<&str>, app_version: Option<&str>) -> Post {
-    payload_to_post_with(tweet, now, app_version, QUOTE_DEPTH)
-}
-
-/// `payload_to_post` with an explicit budget of quote levels below the payload.
-///
-/// `budget` is how many levels the caller will draw: 2 for a post that is the
-/// root of the tree, 1 for a payload that is itself going to sit at level 1
-/// (`attach_quote_from_text` fetches a post that becomes `post.quote`, so it may
-/// only carry one level of its own).
-pub fn payload_to_post_with(
-    tweet: &Value,
+/// Builds a [`Post`] (up to `budget` quote levels deep) and plans its media
+/// and any follow-up tweet IDs to fetch in a batch.
+pub(crate) fn build_post(
+    store: &ApiStore,
+    id: &str,
     now: Option<&str>,
-    app_version: Option<&str>,
+    now_ms: u64,
     budget: usize,
-) -> Post {
-    payload_to_post_at(tweet, now, app_version, 0, budget)
+) -> Option<BuiltPost> {
+    let mut media_slots = Vec::new();
+    let mut link_info = BTreeMap::new();
+    let mut missing = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let (post, pinned) = build_post_at(
+        store,
+        id,
+        now,
+        now_ms,
+        0,
+        budget,
+        &mut media_slots,
+        &mut link_info,
+        &mut missing,
+        &mut visited,
+    )?;
+    Some(BuiltPost {
+        post,
+        pinned,
+        media_slots,
+        link_info,
+        missing_tweet_ids: missing.into_iter().collect(),
+    })
 }
 
-/// `depth` is how many quote levels are above this payload (0 for the root), so
-/// a quote is built while `depth < budget` and the level past the budget is
-/// never constructed.
-fn payload_to_post_at(
-    tweet: &Value,
+/// Converts a single tweet in `store` into a [`Post`] with the default depth
+/// budget ([`QUOTE_DEPTH`]).
+pub fn tweet_to_post(store: &ApiStore, id: &str, now: Option<&str>) -> Option<Post> {
+    let now_ms = now.and_then(parse_iso_utc_ms).unwrap_or(0);
+    build_post(store, id, now, now_ms, QUOTE_DEPTH).map(|built| built.post)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_post_at(
+    store: &ApiStore,
+    id: &str,
     now: Option<&str>,
-    app_version: Option<&str>,
+    now_ms: u64,
     depth: usize,
     budget: usize,
-) -> Post {
-    let text_full = get_str(tweet, &["details", "full_text"]);
+    media_slots: &mut Vec<SlotMedia>,
+    link_info: &mut BTreeMap<String, ApiLinkInfo>,
+    missing: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+) -> Option<(Post, bool)> {
+    let tweet = store.tweet(id)?;
+    if !visited.insert(id.to_string()) {
+        return None;
+    }
     let body_shown = display_text(tweet);
-    let note_text = get_str(
-        tweet,
-        &["note_tweet", "note_tweet_results", "result", "text"],
-    );
-    let has_note = note_text
-        .as_deref()
-        .map(|text| !text.is_empty())
-        .unwrap_or(false);
-    let server_cut = has_note
-        && body_shown.chars().count()
-            < note_text
-                .as_deref()
-                .unwrap_or("")
-                .chars()
-                .count()
-                .saturating_sub(1)
-        && !body_shown.ends_with('…');
-    let is_expandable = tweet
-        .pointer("/note_tweet/is_expandable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let is_long = is_expandable && has_note && server_cut;
-    let body = if is_long {
-        well_formed(note_text.as_deref().unwrap_or(""))
-    } else {
-        body_shown
+    let note_text = tweet
+        .note_tweet
+        .as_ref()
+        .and_then(|note| note.text.as_deref())
+        .filter(|text| !text.is_empty());
+    let note_decoded = note_text.map(well_formed);
+    let is_long = match note_decoded.as_deref() {
+        Some(note) => {
+            let body_cp = body_shown.chars().count();
+            let note_cp = note.chars().count();
+            note_cp > body_cp.saturating_add(1) || (note_cp > body_cp && body_shown.ends_with('…'))
+        }
+        None => false,
     };
+    let body = if is_long {
+        note_decoded.clone().unwrap_or_default()
+    } else {
+        body_shown.clone()
+    };
+
+    let author_user = tweet.author_id.as_deref().and_then(|uid| store.user(uid));
+    let author = author_user.map(author_from_user).unwrap_or_default();
+    let pinned = author_user
+        .and_then(|user| user.pinned_tweet_id.as_deref())
+        .is_some_and(|pin| pin == tweet.id);
+
+    let (media, media_plans) = media_of(tweet, &author.handle, store, missing);
+    let poll = poll_of(tweet, store, now_ms, depth, missing);
 
     let mut post = Post {
         text: body,
-        author: author_of(tweet),
-        media: media_of(tweet),
-        poll: poll_of(tweet),
+        author,
+        media,
+        poll,
         ..Post::default()
     };
-    if let Some(shown) = text_full.as_deref().filter(|_| has_note) {
-        post.long_post_body = Some(well_formed(shown));
+
+    if is_long {
+        post.long_post = Some(true);
+        // Strip a synthetic trailing ellipsis that X API v2's `text` truncation
+        // appends when the note itself does not carry an ellipsis there.
+        let cut = strip_synthetic_ellipsis(&body_shown, note_decoded.as_deref().unwrap_or(""));
+        if !cut.is_empty() {
+            post.long_post_body = Some(cut.to_string());
+        }
     }
-    if let Some(version) = app_version {
-        post.app_version = Some(version.to_string());
-    }
-    if let Some(links) = display_links(tweet) {
+
+    let (links, targets) = display_links(tweet, is_long);
+    if !links.is_empty() {
         post.links = links;
     }
-    if let Some(labels) = entity_labels(tweet) {
+    if depth == 0 {
+        *link_info = targets;
+    }
+
+    let labels = entity_labels(tweet, is_long);
+    if !labels.is_empty() {
         post.entity_labels = labels;
     }
-    if let Some(id) = tweet
-        .pointer("/reply_to_results/rest_id")
-        .or_else(|| tweet.pointer("/details/in_reply_to_status_id_str"))
-        .and_then(Value::as_str)
-    {
-        post.reply_to = Some(id.to_string());
+
+    let reply_to = tweet
+        .referenced_tweets
+        .iter()
+        .find(|r| r.kind == "replied_to")
+        .map(|r| r.id.as_str());
+    if let Some(reply_id) = reply_to {
+        post.reply_to = Some(reply_id.to_string());
     }
     if let Some(handle) = tweet
-        .pointer("/reply_to_user_results/result/core/screen_name")
-        .or_else(|| tweet.pointer("/details/in_reply_to_screen_name"))
-        .and_then(Value::as_str)
+        .in_reply_to_user_id
+        .as_deref()
+        .and_then(|uid| store.user(uid))
+        .or_else(|| {
+            reply_to
+                .and_then(|rid| store.tweet(rid))
+                .and_then(|rt| rt.author_id.as_deref())
+                .and_then(|uid| store.user(uid))
+        })
+        .map(|user| user.username.as_str())
+        .filter(|name| !name.is_empty())
     {
         post.reply_to_handle = Some(handle.to_string());
     }
-    if let Some(created) = tweet
-        .pointer("/details/created_at_ms")
-        .and_then(Value::as_i64)
-    {
-        post.created_at = Some(iso8601_ms(created));
+
+    if let Some(created) = tweet.created_at.as_deref().filter(|s| !s.is_empty()) {
+        post.created_at = Some(created.to_string());
     }
-    let retweets = get_u64(tweet, &["counts", "retweet_count"]);
-    let quotes = get_u64(tweet, &["counts", "quote_count"]);
-    post.counts = Some(Counts {
-        replies: get_u64(tweet, &["counts", "reply_count"]),
-        reposts: retweets + quotes,
-        likes: get_u64(tweet, &["counts", "favorite_count"]),
-        views: get_u64(tweet, &["views", "count"]),
-        bookmarks: get_u64(tweet, &["counts", "bookmark_count"]),
-    });
-    if is_long {
-        post.long_post = Some(true);
-    }
-    let tags: Vec<String> = tweet
-        .get("media_entities2")
-        .and_then(Value::as_array)
-        .map(|media| {
-            media
-                .iter()
-                .flat_map(|entry| {
-                    entry
-                        .pointer("/features/all/tags")
-                        .and_then(Value::as_array)
-                        .map(|tags| tags.as_slice())
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter(|tag| {
-                            tag.get("name").and_then(Value::as_str).is_some()
-                                && tag
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .map(|kind| kind == "user")
-                                    .unwrap_or(true)
-                        })
-                        .filter_map(|tag| {
-                            tag.get("name").and_then(Value::as_str).map(str::to_string)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if !tags.is_empty() {
-        post.media_tags = tags;
+    if let Some(metrics) = &tweet.public_metrics {
+        post.counts = Some(Counts {
+            replies: metrics.reply_count,
+            reposts: metrics.retweet_count.saturating_add(metrics.quote_count),
+            likes: metrics.like_count,
+            views: metrics.impression_count,
+            bookmarks: metrics.bookmark_count,
+        });
     }
     if let Some(now) = now {
         post.now = Some(now.to_string());
     }
+
+    if let Some(slot) = match depth {
+        0 => Some(Slot::Post),
+        1 => Some(Slot::Quote),
+        2 => Some(Slot::QuoteQuote),
+        _ => None,
+    } {
+        media_slots.push(SlotMedia {
+            slot,
+            items: media_plans,
+            avatar_url: author_user.and_then(|u| u.profile_image_url.clone()),
+            badge_url: author_user
+                .and_then(|u| u.affiliation.as_ref())
+                .and_then(|a| a.badge_url.clone())
+                .filter(|u| !u.is_empty()),
+        });
+    }
+
     if depth < budget {
-        if let Some(quoted) = quote_payload(tweet) {
-            post.quote = Some(Box::new(payload_to_post_at(
-                quoted,
+        if let Some(quoted_ref) = tweet.referenced_tweets.iter().find(|r| r.kind == "quoted") {
+            if let Some((quoted_post, _)) = build_post_at(
+                store,
+                &quoted_ref.id,
                 now,
-                app_version,
+                now_ms,
                 depth + 1,
                 budget,
-            )));
+                media_slots,
+                link_info,
+                missing,
+                visited,
+            ) {
+                post.quote = Some(Box::new(quoted_post));
+            } else if !visited.contains(&quoted_ref.id) {
+                missing.insert(quoted_ref.id.clone());
+            }
         }
     }
-    post
+
+    Some((post, pinned))
 }
 
-/// The displayed body: `full_text` cut to `display_text_range`, in code points.
-pub fn display_text(tweet: &Value) -> String {
-    let full = get_str(tweet, &["details", "full_text"]).unwrap_or_default();
-    let chars: Vec<char> = full.chars().collect();
-    let range = tweet
-        .pointer("/details/display_text_range")
-        .and_then(Value::as_array);
-    let Some(range) = range else {
-        return well_formed(&full);
+/// Extracts one media item for `/status/<id>/video/<N>` or `/photo/<N>`.
+pub(crate) fn media_item_from_api(
+    store: &ApiStore,
+    tweet_id: &str,
+    index: usize,
+    own_handle: &str,
+) -> Option<ApiMediaAttach> {
+    let tweet = store.tweet(tweet_id)?;
+    let attachments = tweet.attachments.as_ref()?;
+    let valid: Vec<(usize, &ApiMedia)> = attachments
+        .media_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(i, key)| store.media(key).map(|m| (i, m)))
+        .filter(|(_, m)| m.width > 0 && m.height > 0)
+        .collect();
+    let &(orig_idx, entry) = valid.get(index).or_else(|| valid.first())?;
+    let mut media = convert_media(entry);
+    let base_url = media_base_url(entry).map(str::to_string);
+
+    // Prefer the original media source tweet's author when embedded, else the
+    // referenced tweet's own author. Never credit our own draft author.
+    let source_user = attachments
+        .media_source_tweet_id
+        .get(orig_idx)
+        .or_else(|| {
+            (attachments.media_source_tweet_id.len() == 1 && attachments.media_keys.len() == 1)
+                .then(|| &attachments.media_source_tweet_id[0])
+        })
+        .and_then(|sid| store.tweet(sid))
+        .and_then(|st| st.author_id.as_deref())
+        .and_then(|uid| store.user(uid))
+        .or_else(|| tweet.author_id.as_deref().and_then(|uid| store.user(uid)));
+
+    let mut source_avatar_url = None;
+    if let Some(user) = source_user {
+        let author = author_from_user(user);
+        let own = own_handle.trim();
+        if !author.handle.is_empty() && (own.is_empty() || !author.handle.eq_ignore_ascii_case(own))
+        {
+            source_avatar_url = user.profile_image_url.clone();
+            media.source_author = Some(author);
+        }
+    }
+    Some(ApiMediaAttach {
+        media,
+        base_url,
+        source_avatar_url,
+    })
+}
+
+fn strip_synthetic_ellipsis<'a>(body_shown: &'a str, note: &str) -> &'a str {
+    let trimmed = body_shown.trim_end();
+    if let Some(without) = trimmed.strip_suffix('…') {
+        let prefix = without.trim_end();
+        if note.starts_with(prefix) && !note[prefix.len()..].starts_with('…') {
+            return prefix;
+        }
+    }
+    trimmed
+}
+
+/// The displayed body: `text` cut to `display_text_range`, in code points.
+pub fn display_text(tweet: &ApiTweet) -> String {
+    let Some(range) = tweet.display_text_range.as_deref() else {
+        return well_formed(&tweet.text);
     };
-    let start = range.first().and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
-    let end = range
-        .get(1)
-        .and_then(Value::as_i64)
-        .unwrap_or(chars.len() as i64)
-        .max(0) as usize;
-    let start = start.min(chars.len());
-    let end = end.clamp(start, chars.len());
-    well_formed(&chars[start..end].iter().collect::<String>())
+    let start = range.first().copied().unwrap_or(0).max(0) as usize;
+    let end = range.get(1).copied().map(|v| v.max(0) as usize);
+    well_formed(slice_chars(&tweet.text, start, end))
 }
 
-fn author_of(tweet: &Value) -> Author {
-    author_from_user(
-        tweet
-            .pointer("/core/user_results/result")
-            .unwrap_or(&Value::Null),
-    )
+fn slice_chars(text: &str, start: usize, end: Option<usize>) -> &str {
+    let mut byte_start = text.len();
+    let mut byte_end = text.len();
+    let end = end.unwrap_or(usize::MAX);
+    if start >= end {
+        return "";
+    }
+    for (idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if idx == start {
+            byte_start = byte_idx;
+        }
+        if idx == end {
+            byte_end = byte_idx;
+            break;
+        }
+    }
+    if byte_start >= byte_end {
+        ""
+    } else {
+        &text[byte_start..byte_end]
+    }
 }
 
-/// A payload's `.../result` user object as an [`Author`].
-///
-/// The same object is the post's author (`core.user_results.result`) and, on a
-/// "Post video"/"Post photo", the media's original author
-/// (`media_entities2[i].source_user_results.result` — `ESPN.html`
-/// `2120005259485425936` credits `@NFL` that way), so both go through here.
-pub fn author_from_user(user: &Value) -> Author {
-    let user = user.clone();
-    let name = get_str(&user, &["core", "name"]).unwrap_or_default();
-    let handle = get_str(&user, &["core", "screen_name"]).unwrap_or_default();
-    let verified_type = get_str(&user, &["verification", "verified_type"]).unwrap_or_default();
-    let blue = user
-        .pointer("/verification/is_blue_verified")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let verified = match verified_type.as_str() {
-        "Business" => Verified::Business,
-        "Government" => Verified::Government,
-        _ if blue => Verified::Blue,
+/// An X API v2 user object as an [`Author`].
+pub fn author_from_user(user: &ApiUser) -> Author {
+    let verified = match user
+        .verified_type
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("business") => Verified::Business,
+        Some("government") => Verified::Government,
+        Some("blue") => Verified::Blue,
+        Some("none") => Verified::None,
+        _ if user.verified => Verified::Blue,
         _ => Verified::None,
     };
-    let mut author = Author {
-        name: well_formed(&name),
-        handle,
+    let affiliate = user
+        .affiliation
+        .as_ref()
+        .and_then(|aff| aff.description.as_deref())
+        .filter(|desc| !desc.is_empty())
+        .map(|desc| Affiliate {
+            name: well_formed(desc),
+            badge: None,
+        });
+    Author {
+        name: well_formed(&user.name),
+        handle: user.username.clone(),
         verified,
-        ..Author::default()
-    };
-    if let Some(label) = user.pointer("/identity_profile_labels_highlighted_label/label") {
-        if let Some(description) = label.get("description").and_then(Value::as_str) {
-            if !description.is_empty() {
-                author.affiliate = Some(xeet_core::model::Affiliate {
-                    name: well_formed(description),
-                    badge: None,
-                });
-            }
-        }
+        avatar: None,
+        // X API v2 does not return `profile_image_shape`; verified business
+        // organizations always use a square avatar on X.
+        square_avatar: verified == Verified::Business,
+        protected: user.protected,
+        affiliate,
     }
-    if user
-        .pointer("/privacy/protected")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        author.protected = true;
-    }
-    if user.get("profile_image_shape").and_then(Value::as_str) == Some("Square") {
-        author.square_avatar = true;
-    }
-    author
 }
 
-fn media_of(tweet: &Value) -> Vec<Media> {
-    let mut out = Vec::new();
-    let Some(entries) = tweet.get("media_entities2").and_then(Value::as_array) else {
-        return out;
+fn convert_media(entry: &ApiMedia) -> Media {
+    let kind = match entry.kind.as_str() {
+        "video" => MediaKind::Video,
+        "animated_gif" => MediaKind::Gif,
+        _ => MediaKind::Image,
     };
-    for entry in entries {
-        let width = entry
-            .pointer("/original_info/width")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let height = entry
-            .pointer("/original_info/height")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if width == 0 || height == 0 {
+    let alt = entry
+        .alt_text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(well_formed);
+    let duration = entry
+        .duration_ms
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| (ms / 1000.0) as f32);
+    Media {
+        kind,
+        width: entry.width,
+        height: entry.height,
+        alt,
+        data: None,
+        duration,
+        source_author: None,
+    }
+}
+
+fn media_base_url(entry: &ApiMedia) -> Option<&str> {
+    match entry.kind.as_str() {
+        "video" | "animated_gif" => entry.preview_image_url.as_deref().or(entry.url.as_deref()),
+        _ => entry.url.as_deref().or(entry.preview_image_url.as_deref()),
+    }
+    .filter(|u| !u.is_empty())
+}
+
+fn media_of(
+    tweet: &ApiTweet,
+    own_handle: &str,
+    store: &ApiStore,
+    missing: &mut BTreeSet<String>,
+) -> (Vec<Media>, Vec<MediaItemPlan>) {
+    let mut out = Vec::new();
+    let mut plans = Vec::new();
+    let Some(attachments) = &tweet.attachments else {
+        return (out, plans);
+    };
+    for (orig_idx, key) in attachments.media_keys.iter().enumerate() {
+        let Some(entry) = store.media(key) else {
+            continue;
+        };
+        if entry.width == 0 || entry.height == 0 {
             continue;
         }
-        let kind = match entry.get("type").and_then(Value::as_str) {
-            Some("video") => MediaKind::Video,
-            Some("animated_gif") => MediaKind::Gif,
-            _ => MediaKind::Image,
-        };
-        let mut media = Media {
-            kind,
-            width: width as u32,
-            height: height as u32,
-            ..Media::default()
-        };
-        if let Some(alt) = entry.get("ext_alt_text").and_then(Value::as_str) {
-            if !alt.is_empty() {
-                media.alt = Some(well_formed(alt));
-            }
-        }
-        if let Some(millis) = entry
-            .pointer("/video_info/duration_millis")
-            .and_then(Value::as_f64)
-        {
-            if millis > 0.0 {
-                media.duration = Some((millis / 1000.0) as f32);
-            }
-        }
-        // "Post video" / "Post photo": the media came from another post, and X
-        // credits that post's author in the attribution badge. A source that is
-        // the post's own author is not an attribution, so it is dropped.
-        if let Some(source) = entry.pointer("/source_user_results/result") {
-            let author = author_from_user(source);
-            if !author.handle.is_empty()
-                && !author
-                    .handle
-                    .eq_ignore_ascii_case(tweet_handle(tweet).as_str())
-            {
-                media.source_author = Some(author);
-            }
-        }
-        out.push(media);
-    }
-    out
-}
-
-/// Extracts `poll2choice_text_only` .. `poll4choice_text_only` from X's card
-/// `binding_values` (both SSR array `[{key, value}]` and Syndication map forms).
-fn poll_of(tweet: &Value) -> Option<xeet_core::model::Poll> {
-    let card = tweet
-        .pointer("/card/legacy")
-        .or_else(|| tweet.get("card"))?;
-    let name = card.get("name").and_then(Value::as_str)?;
-    if !name.starts_with("poll") {
-        return None;
-    }
-    let bv = card.get("binding_values")?;
-    let lookup_str = |wanted: &str| -> Option<String> {
-        if let Some(arr) = bv.as_array() {
-            for item in arr {
-                if item.get("key").and_then(Value::as_str) == Some(wanted) {
-                    return item
-                        .pointer("/value/string_value")
-                        .and_then(Value::as_str)
-                        .map(well_formed);
+        let mut media = convert_media(entry);
+        let mut source_avatar_url = None;
+        let source_id = attachments.media_source_tweet_id.get(orig_idx).or_else(|| {
+            (attachments.media_source_tweet_id.len() == 1 && attachments.media_keys.len() == 1)
+                .then(|| &attachments.media_source_tweet_id[0])
+        });
+        if let Some(sid) = source_id.filter(|sid| sid.as_str() != tweet.id.as_str()) {
+            match store.tweet(sid) {
+                Some(source_tweet) => {
+                    if let Some(uid) = source_tweet.author_id.as_deref() {
+                        match store.user(uid) {
+                            Some(user) => {
+                                let author = author_from_user(user);
+                                if !author.handle.is_empty()
+                                    && !author.handle.eq_ignore_ascii_case(own_handle)
+                                {
+                                    source_avatar_url = user.profile_image_url.clone();
+                                    media.source_author = Some(author);
+                                }
+                            }
+                            None => {
+                                missing.insert(sid.clone());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    missing.insert(sid.clone());
                 }
             }
-            None
-        } else {
-            bv.get(wanted)
-                .and_then(|v| v.get("string_value"))
-                .and_then(Value::as_str)
-                .map(well_formed)
         }
+        plans.push(MediaItemPlan {
+            base_url: media_base_url(entry).map(str::to_string),
+            source_avatar_url,
+        });
+        out.push(media);
+    }
+    (out, plans)
+}
+
+fn poll_of(
+    tweet: &ApiTweet,
+    store: &ApiStore,
+    now_ms: u64,
+    depth: usize,
+    missing: &mut BTreeSet<String>,
+) -> Option<Poll> {
+    let poll_id = tweet
+        .attachments
+        .as_ref()
+        .and_then(|a| a.poll_ids.first())?;
+    let Some(poll) = store.poll(poll_id) else {
+        // X API v2 expands `attachments.poll_ids` only on the primary tweet,
+        // not on referenced tweets; queue the quoted tweet for the batch wave.
+        if depth > 0 {
+            missing.insert(tweet.id.clone());
+        }
+        return None;
     };
-    let mut choices = Vec::new();
-    let mut counts = Vec::new();
-    for i in 1..=4 {
-        let Some(label) = lookup_str(&format!("choice{i}_label")) else {
-            break;
-        };
+    let mut options: Vec<&ApiPollOption> = poll.options.iter().collect();
+    options.sort_by_key(|o| o.position);
+    let mut choices = Vec::with_capacity(options.len());
+    let mut counts = Vec::with_capacity(options.len());
+    for option in options {
+        let label = well_formed(&option.label);
         if label.trim().is_empty() {
-            break;
+            continue;
         }
-        let n: u64 = lookup_str(&format!("choice{i}_count"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
         choices.push(label);
-        counts.push(n);
+        counts.push(option.votes);
     }
     if choices.len() < 2 {
         return None;
     }
-    let has_votes = counts.iter().any(|&c| c > 0);
+    let closed = poll
+        .voting_status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("closed"));
+    let has_votes = closed || counts.iter().any(|&c| c > 0);
     let seconds_left = if has_votes {
         None
+    } else if let Some(end_ms) = poll.end_datetime.as_deref().and_then(parse_iso_utc_ms) {
+        if now_ms > 0 {
+            Some(end_ms.saturating_sub(now_ms) / 1000)
+        } else {
+            poll.duration_minutes
+                .filter(|&m| m > 0)
+                .map(|m| m.saturating_mul(60))
+        }
     } else {
-        lookup_str("duration_minutes")
-            .and_then(|m| m.parse::<u64>().ok())
+        poll.duration_minutes
             .filter(|&m| m > 0)
             .map(|m| m.saturating_mul(60))
     };
-    Some(xeet_core::model::Poll {
+    Some(Poll {
         choices,
         votes: has_votes.then_some(counts),
         seconds_left,
     })
 }
 
-/// The payload's own display forms for links, keyed by the token in the text.
+fn is_media_url_entity(url: &ApiUrlEntity) -> bool {
+    if url.media_key.is_some() {
+        return true;
+    }
+    url.display_url.as_deref().is_some_and(|d| {
+        d.starts_with("pic.twitter.com/")
+            || d.starts_with("pic.x.com/")
+            || d.eq_ignore_ascii_case("pic.twitter.com")
+            || d.eq_ignore_ascii_case("pic.x.com")
+    })
+}
+
+/// The payload's display forms and unwound crawl targets, keyed by the token
+/// written in the post text.
 fn display_links(
-    tweet: &Value,
-) -> Option<std::collections::BTreeMap<String, xeet_core::model::LinkMeta>> {
-    let mut links = std::collections::BTreeMap::new();
-    let mut add = |written: &str, display: &str| {
-        if written.is_empty() || display.is_empty() {
+    tweet: &ApiTweet,
+    is_long: bool,
+) -> (BTreeMap<String, LinkMeta>, BTreeMap<String, ApiLinkInfo>) {
+    let mut links = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    let mut record = |written: &str, entity: &ApiUrlEntity| {
+        if written.is_empty() || is_media_url_entity(entity) {
             return;
         }
-        let entry = links
-            .entry(written.to_string())
-            .or_insert_with(xeet_core::model::LinkMeta::default);
-        entry.display = Some(well_formed(display));
+        let display = entity
+            .display_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(well_formed);
+        if let Some(display) = &display {
+            let entry = links
+                .entry(written.to_string())
+                .or_insert_with(LinkMeta::default);
+            entry.display = Some(display.clone());
+        } else if entity.expanded_url.is_some() || entity.unwound_url.is_some() {
+            links
+                .entry(written.to_string())
+                .or_insert_with(LinkMeta::default);
+        }
+        let target_url = entity
+            .unwound_url
+            .as_deref()
+            .or(entity.expanded_url.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(written)
+            .to_string();
+        let image_url = entity
+            .images
+            .iter()
+            .find(|img| !img.url.is_empty())
+            .map(|img| img.url.clone());
+        targets.insert(
+            written.to_string(),
+            ApiLinkInfo {
+                target_url,
+                display_url: display,
+                image_url,
+            },
+        );
     };
-    if let Some(urls) = tweet.get("url_entities").and_then(Value::as_array) {
-        for url in urls {
-            let written = url.get("url").and_then(Value::as_str).unwrap_or_default();
-            if let Some(display) = url.get("display_url").and_then(Value::as_str) {
-                add(written, display);
-            }
+
+    if let Some(entities) = &tweet.entities {
+        for url in &entities.urls {
+            record(&url.url, url);
         }
     }
-    // A note's entity set is separate, and the t.co it names can differ from the
-    // token written in the note; the indices point at the text, so key by that.
-    let note_text = tweet
-        .pointer("/note_tweet/note_tweet_results/result/text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let note_chars: Vec<char> = note_text.chars().collect();
-    for set in ["urls", "url_entities"] {
-        let Some(urls) = tweet
-            .pointer(&format!(
-                "/note_tweet/note_tweet_results/result/entity_set/{set}"
-            ))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for url in urls {
-            let display = url
-                .get("display_url")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let (Some(start), Some(end)) = (
-                url.pointer("/indices/0").and_then(Value::as_u64),
-                url.pointer("/indices/1").and_then(Value::as_u64),
-            ) {
-                let (start, end) = (start as usize, (end as usize).min(note_chars.len()));
-                if start < end {
-                    let written: String = note_chars[start..end].iter().collect();
-                    add(&written, display);
+    if is_long {
+        if let Some(note) = &tweet.note_tweet {
+            let note_text = note.text.as_deref().unwrap_or_default();
+            if let Some(entities) = &note.entities {
+                for url in &entities.urls {
+                    if let (Some(start), Some(end)) = (url.start, url.end) {
+                        let written = slice_chars(note_text, start, Some(end));
+                        if !written.is_empty() {
+                            record(written, url);
+                        }
+                    }
+                    if !url.url.is_empty() {
+                        record(&url.url, url);
+                    }
                 }
             }
-            if let Some(written) = url.get("url").and_then(Value::as_str) {
-                add(written, display);
+        }
+    }
+    (links, targets)
+}
+
+fn entity_labels(tweet: &ApiTweet, is_long: bool) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let mut collect = |source: &str, mentions: &[ApiMentionEntity]| {
+        for mention in mentions {
+            if mention.username.is_empty() {
+                continue;
+            }
+            let (Some(start), Some(end)) = (mention.start, mention.end) else {
+                continue;
+            };
+            let written = slice_chars(source, start, Some(end));
+            if !written.is_empty() {
+                labels.insert(written.to_string(), format!("@{}", mention.username));
             }
         }
+    };
+    if is_long {
+        if let Some(note) = &tweet.note_tweet {
+            if let (Some(text), Some(entities)) = (&note.text, &note.entities) {
+                collect(text, &entities.mentions);
+            }
+        }
+    } else if let Some(entities) = &tweet.entities {
+        collect(&tweet.text, &entities.mentions);
     }
-    if links.is_empty() {
-        None
-    } else {
-        Some(links)
-    }
+    labels
 }
 
-fn entity_labels(tweet: &Value) -> Option<std::collections::BTreeMap<String, String>> {
-    let mentions = tweet.get("mention_entities")?.as_array()?;
-    let chars: Vec<char> = get_str(tweet, &["details", "full_text"])
-        .unwrap_or_default()
-        .chars()
-        .collect();
-    let mut labels = std::collections::BTreeMap::new();
-    for mention in mentions {
-        let start = mention
-            .pointer("/indices/0")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
-        let end = mention
-            .pointer("/indices/1")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
-        let Some(screen_name) = mention.get("screen_name").and_then(Value::as_str) else {
-            continue;
-        };
-        let (Some(start), Some(end)) = (start, end) else {
-            continue;
-        };
-        if start >= end || end > chars.len() {
-            continue;
-        }
-        let written: String = chars[start..end].iter().collect();
-        if !written.is_empty() {
-            labels.insert(written, format!("@{screen_name}"));
-        }
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.sss]Z`) into epoch
+/// milliseconds.
+pub fn parse_iso_utc_ms(text: &str) -> Option<u64> {
+    let text = text.trim().strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
     }
-    if labels.is_empty() {
-        None
-    } else {
-        Some(labels)
+    let (hms, frac) = match time.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time, None),
+    };
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let minute: u64 = t.next()?.parse().ok()?;
+    let second: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
     }
+    let millis: u64 = match frac {
+        Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut value = 0u64;
+            let bytes = f.as_bytes();
+            for i in 0..3 {
+                let digit = bytes.get(i).map(|b| (b - b'0') as u64).unwrap_or(0);
+                value = value * 10 + digit;
+            }
+            value
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    // Howard Hinnant's `days_from_civil`.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    secs.checked_mul(1000)?.checked_add(millis)
 }
 
-/// Decodes HTML entities and drops unpaired surrogates. The payload is escaped
-/// JSON inside a JSON string, so a post's text really does contain `&amp;`.
+/// Decodes HTML entities once. X API v2 returns `&amp;`, `&lt;`, `&gt;` in
+/// post text, notes, names, and poll labels.
 pub fn well_formed(text: &str) -> String {
-    let decoded = crate::cards::decode_entities(text);
-    // `String` cannot hold a lone surrogate, so nothing to drop here; kept as a
-    // named step so the port reads like the converter it came from.
-    decoded
+    crate::cards::decode_entities(text)
 }
 
-fn get_str(value: &Value, path: &[&str]) -> Option<String> {
-    let mut current = value;
-    for key in path {
-        current = current.get(*key)?;
-    }
-    current.as_str().map(str::to_string)
-}
-
-fn get_u64(value: &Value, path: &[&str]) -> u64 {
-    let mut current = value;
-    for key in path {
-        current = match current.get(*key) {
-            Some(next) => next,
-            None => return 0,
-        };
-    }
-    current
-        .as_u64()
-        .or_else(|| current.as_str().and_then(|text| text.parse().ok()))
-        .unwrap_or(0)
-}
-
-fn iso8601_ms(ms: i64) -> String {
-    // Days-from-civil, as in `commands/serve.rs`; valid for any `i64` millis.
-    let seconds = ms.div_euclid(1000);
-    let millis = ms.rem_euclid(1000);
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
+// ---------------------------------------------------------------------------
+// Status URL parsing
+// ---------------------------------------------------------------------------
 
 /// The status id in an `x.com`/`twitter.com` URL, if there is one.
 pub fn status_id(url: &str) -> Option<String> {
@@ -933,7 +1122,6 @@ pub fn status_handle(url: &str) -> Option<String> {
         return None;
     }
     let segments: Vec<&str> = parsed.path.split('/').filter(|s| !s.is_empty()).collect();
-    // `/i/status/<id>` and `/i/web/status/<id>` carry no handle.
     if segments.first() == Some(&"i") {
         return None;
     }
@@ -949,28 +1137,12 @@ pub fn status_handle(url: &str) -> Option<String> {
     valid.then(|| (*handle).to_string())
 }
 
-/// The tweet's own screen name, lower-cased, or an empty string.
-fn tweet_handle(tweet: &Value) -> String {
-    tweet
-        .pointer("/core/user_results/result/core/screen_name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
 /// A status URL, and which of the post's media items it names.
-///
-/// X's composer treats the two differently: a plain status URL at the end of a
-/// draft becomes a **Quote Tweet**, while `/status/<id>/video/<N>` and
-/// `/status/<id>/photo/<N>` ("Post video" / "Post photo") embed **that media
-/// item** with the original author credited
-/// (`quote-media-toggle-jMLU_r6g`, `post-media-menu-item-jECN8x_w`). The suffix
-/// is 1-based, as X writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusRef {
     pub id: String,
     /// `Some((kind, index))` for `/video/<N>` or `/photo/<N>`; `index` is 0-based.
-    pub media: Option<(xeet_core::model::MediaKind, usize)>,
+    pub media: Option<(MediaKind, usize)>,
 }
 
 /// The status URL in `url`, with its media suffix if it has one.
@@ -986,14 +1158,11 @@ pub fn status_ref(url: &str) -> Option<StatusRef> {
             if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
                 return None;
             }
-            // `/status/<id>`, `/status/<id>/video/1`, `/status/<id>/photo/2`,
-            // and the `/status/<id>/video/1?t=1s` a share sheet adds (the query
-            // is not part of the path).
             let media = match (segments.get(index + 2), segments.get(index + 3)) {
                 (Some(kind), Some(number)) => {
                     let kind = match kind.to_ascii_lowercase().as_str() {
-                        "video" => Some(xeet_core::model::MediaKind::Video),
-                        "photo" => Some(xeet_core::model::MediaKind::Image),
+                        "video" => Some(MediaKind::Video),
+                        "photo" => Some(MediaKind::Image),
                         _ => None,
                     };
                     kind.and_then(|kind| {
@@ -1015,99 +1184,71 @@ pub fn status_ref(url: &str) -> Option<StatusRef> {
     None
 }
 
-/// `https://x.com/i/status/<id>`, the form the page fetch and cache keys use.
+/// `https://x.com/i/status/<id>`, the canonical public permalink for a post ID.
 pub fn canonical_url(id: &str) -> String {
     format!("https://x.com/i/status/{id}")
-}
-
-/// The post's own pinned state, from the page.
-pub fn social_context(html: &str, id: &str) -> Option<SocialContext> {
-    if pinned_ids(html).iter().any(|pinned| pinned == id) {
-        Some(SocialContext::Pinned)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn merge_fills_a_badge_a_slim_copy_dropped() {
-        let mut slim = serde_json::json!({ "core": { "user_results": { "result": {
-            "core": { "name": "Guillermo Rauch", "screen_name": "rauchg" },
-            "identity_profile_labels_highlighted_label": { "label": { "description": "Vercel" } }
-        } } } });
-        let rich = serde_json::json!({ "core": { "user_results": { "result": {
-            "core": { "name": "Someone Else", "screen_name": "rauchg" },
-            "identity_profile_labels_highlighted_label": { "label": {
-                "description": "Vercel",
-                "badge": { "url": "https://pbs.twimg.com/profile_images/1/badge_bigger.png" }
-            } }
-        } } } });
-        merge_missing(&mut slim, &rich);
-        let label = slim
-            .pointer("/core/user_results/result/identity_profile_labels_highlighted_label/label")
-            .unwrap();
-        assert_eq!(
-            label
-                .pointer("/badge/url")
-                .and_then(serde_json::Value::as_str),
-            Some("https://pbs.twimg.com/profile_images/1/badge_bigger.png")
-        );
-        // Values both copies have are the kept copy's.
-        assert_eq!(
-            slim.pointer("/core/user_results/result/core/name")
-                .and_then(serde_json::Value::as_str),
-            Some("Guillermo Rauch")
-        );
-    }
-
-    /// A minimal page in the compact logged-out shape: the payload is escaped
-    /// JSON inside a JSON string, as X's server render embeds it.
-    fn page(payload: serde_json::Value) -> String {
-        let escaped = serde_json::to_string(&serde_json::to_string(&payload).unwrap()).unwrap();
-        format!(r#"<html><head><script>__DATA__ = {escaped};</script></head></html>"#)
-    }
-
-    fn payload() -> serde_json::Value {
-        serde_json::json!({
-            "__typename": "Tweet",
-            "rest_id": "20",
-            "details": {
-                "full_text": "just setting up my twttr https://t.co/abc",
+    fn sample_store() -> ApiStore {
+        let resp: ApiResponse = serde_json::from_value(serde_json::json!({
+            "data": {
+                "id": "20",
+                "text": "just setting up my twttr https://t.co/abc",
                 "display_text_range": [0, 24],
-                "created_at_ms": 1143492614000i64
+                "created_at": "2006-03-21T20:50:14.000Z",
+                "author_id": "12",
+                "entities": {
+                    "urls": [{
+                        "start": 25,
+                        "end": 41,
+                        "url": "https://t.co/abc",
+                        "expanded_url": "https://example.com/a",
+                        "display_url": "example.com/a",
+                        "unwound_url": "https://example.com/final"
+                    }]
+                },
+                "public_metrics": {
+                    "reply_count": 1,
+                    "retweet_count": 2,
+                    "quote_count": 3,
+                    "like_count": 4,
+                    "bookmark_count": 5,
+                    "impression_count": 6
+                }
             },
-            "core": { "user_results": { "result": {
-                "core": { "name": "jack", "screen_name": "jack" },
-                "verification": { "verified_type": "Business", "is_blue_verified": true },
-                "identity_profile_labels_highlighted_label": { "label": { "description": "Block" } }
-            } } },
-            "url_entities": [{
-                "url": "https://t.co/abc",
-                "expanded_url": "https://example.com/a",
-                "display_url": "example.com/a"
-            }],
-            "counts": { "reply_count": 1, "retweet_count": 2, "quote_count": 3, "favorite_count": 4, "bookmark_count": 5 },
-            "views": { "count": "6" }
-        })
+            "includes": {
+                "users": [{
+                    "id": "12",
+                    "name": "jack",
+                    "username": "jack",
+                    "verified": true,
+                    "verified_type": "business",
+                    "pinned_tweet_id": "20",
+                    "affiliation": { "description": "Block" }
+                }]
+            }
+        }))
+        .unwrap();
+        let mut store = ApiStore::default();
+        store.insert_tweet(resp.data.unwrap());
+        store.merge_includes(resp.includes.unwrap());
+        store
     }
 
     #[test]
-    fn extracts_and_converts_a_payload() {
-        let html = page(payload());
-        let payloads = extract_payloads(&html);
-        assert_eq!(payloads.len(), 1);
-        let post = payload_to_post(
-            &payloads[0],
-            Some("2026-11-10T00:00:00.000Z"),
-            Some("3e351742"),
-        );
+    fn converts_an_api_v2_response() {
+        let store = sample_store();
+        let built = build_post(&store, "20", Some("2026-11-10T00:00:00.000Z"), 0, 2).unwrap();
+        assert!(built.pinned);
+        let post = built.post;
         assert_eq!(post.text, "just setting up my twttr");
         assert_eq!(post.author.handle, "jack");
         assert_eq!(post.author.verified, Verified::Business);
+        assert!(post.author.square_avatar);
         assert_eq!(
             post.author.affiliate.as_ref().map(|a| a.name.as_str()),
             Some("Block")
@@ -1120,19 +1261,26 @@ mod tests {
                 .as_deref(),
             Some("example.com/a")
         );
+        assert_eq!(
+            built.link_info["https://t.co/abc"].target_url,
+            "https://example.com/final"
+        );
         let counts = post.counts.unwrap();
         assert_eq!(counts.reposts, 5);
         assert_eq!(counts.likes, 4);
         assert_eq!(counts.views, 6);
-        assert_eq!(post.created_at.as_deref(), Some("2006-03-27T20:50:14.000Z"));
-        assert_eq!(post.app_version.as_deref(), Some("3e351742"));
+        assert_eq!(counts.bookmarks, 5);
+        assert_eq!(post.created_at.as_deref(), Some("2006-03-21T20:50:14.000Z"));
     }
 
     #[test]
     fn display_range_is_code_points() {
-        let mut tweet = payload();
-        tweet["details"]["full_text"] = serde_json::json!("ESPN \u{1f440} tail");
-        tweet["details"]["display_text_range"] = serde_json::json!([0, 6]);
+        let tweet = ApiTweet {
+            id: "1".into(),
+            text: "ESPN \u{1f440} tail".into(),
+            display_text_range: Some(vec![0, 6]),
+            ..Default::default()
+        };
         assert_eq!(display_text(&tweet), "ESPN \u{1f440}");
     }
 
@@ -1143,6 +1291,18 @@ mod tests {
             "Peace & Development"
         );
         assert_eq!(well_formed("&#x1f440;"), "\u{1f440}");
+    }
+
+    #[test]
+    fn parses_iso_utc_timestamps() {
+        assert_eq!(
+            parse_iso_utc_ms("2006-03-21T20:50:14.000Z"),
+            Some(1_142_974_214_000)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2024-02-29T23:59:59Z"),
+            Some(1_709_251_199_000)
+        );
     }
 
     #[test]
@@ -1177,28 +1337,58 @@ mod tests {
     }
 
     #[test]
-    fn pinned_posts_are_found() {
-        let html = r#"{\"socialContext\":{\"context_type\":\"Pin\",\"text\":\"Pinned\"},\"tweet_results\":{\"rest_id\":\"2119752393839800427\",\"result\":{}}}"#;
-        assert_eq!(pinned_ids(html), vec!["2119752393839800427".to_string()]);
-        assert_eq!(
-            social_context(html, "2119752393839800427"),
-            Some(SocialContext::Pinned)
-        );
-        assert_eq!(social_context(html, "1"), None);
+    fn long_posts_take_the_note_body() {
+        let mut store = sample_store();
+        store.tweets.get_mut("20").unwrap().text = "short".into();
+        store.tweets.get_mut("20").unwrap().display_text_range = None;
+        store.tweets.get_mut("20").unwrap().note_tweet = Some(ApiNoteTweet {
+            text: Some("short and a much longer body that was cut".into()),
+            entities: None,
+        });
+        let post = tweet_to_post(&store, "20", None).unwrap();
+        assert_eq!(post.text, "short and a much longer body that was cut");
+        assert_eq!(post.long_post, Some(true));
+        assert_eq!(post.long_post_body.as_deref(), Some("short"));
     }
 
     #[test]
-    fn long_posts_take_the_note_body() {
-        let mut tweet = payload();
-        // Not ending in an ellipsis: X's own "was it cut" test, see the module docs.
-        tweet["details"]["full_text"] = serde_json::json!("short");
-        tweet["note_tweet"] = serde_json::json!({
-            "is_expandable": true,
-            "note_tweet_results": { "result": { "text": "a much longer body that was cut" } }
+    fn strips_synthetic_ellipsis_on_truncated_note() {
+        let mut store = sample_store();
+        store.tweets.get_mut("20").unwrap().text = "hello world…".into();
+        store.tweets.get_mut("20").unwrap().display_text_range = None;
+        store.tweets.get_mut("20").unwrap().note_tweet = Some(ApiNoteTweet {
+            text: Some("hello world and more text here".into()),
+            entities: None,
         });
-        let post = payload_to_post(&tweet, None, None);
-        assert_eq!(post.text, "a much longer body that was cut");
+        let post = tweet_to_post(&store, "20", None).unwrap();
         assert_eq!(post.long_post, Some(true));
-        assert_eq!(post.long_post_body.as_deref(), Some("short"));
+        assert_eq!(post.long_post_body.as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn collects_missing_level2_quote_ids() {
+        let resp: ApiResponse = serde_json::from_value(serde_json::json!({
+            "data": {
+                "id": "1",
+                "text": "outer",
+                "referenced_tweets": [{ "type": "quoted", "id": "2" }]
+            },
+            "includes": {
+                "tweets": [{
+                    "id": "2",
+                    "text": "middle",
+                    "referenced_tweets": [{ "type": "quoted", "id": "3" }]
+                }]
+            }
+        }))
+        .unwrap();
+        let mut store = ApiStore::default();
+        store.insert_tweet(resp.data.unwrap());
+        store.merge_includes(resp.includes.unwrap());
+        let built = build_post(&store, "1", None, 0, 2).unwrap();
+        assert_eq!(built.missing_tweet_ids, vec!["3".to_string()]);
+        // Budget 1 stops before level 2, so "3" is not requested.
+        let shallow = build_post(&store, "1", None, 0, 1).unwrap();
+        assert!(shallow.missing_tweet_ids.is_empty());
     }
 }

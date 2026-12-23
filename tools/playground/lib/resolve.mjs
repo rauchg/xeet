@@ -47,13 +47,6 @@ export const LINKS_CACHE = join(PLAYGROUND_CACHE, "links");
  *  free, and the playground can send `links: false` while typing. */
 const LINK_BUDGET_MS = 4000;
 
-/** Between network requests to X: the capture tools' policy (≥1 s). */
-const MIN_GAP_MS = 1100;
-/** A logged-out desktop Chrome UA. X serves the same server render to any
- *  logged-out client; an obviously automated UA is likelier to be challenged. */
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
-
 export class ResolveError extends Error {
   constructor(message, { status = 400, code = "resolve_failed", fields = [], warnings = [] } = {}) {
     super(message);
@@ -64,8 +57,6 @@ export class ResolveError extends Error {
     this.warnings = warnings;
   }
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The canonical status URL shape: x.com/<handle>/status/<id> and friends. */
 const STATUS_URL = /^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[^/?#]+|i\/web)\/status(?:es)?\/(\d+)/i;
@@ -477,61 +468,21 @@ async function pageFor(id, input, { offline, warnings }) {
     };
   }
 
-  if (offline) {
-    const seeded = await seedFromCorpus(id);
-    if (!seeded) {
-      throw new ResolveError(`post ${id} is not in the cache, and the server is offline`, {
-        code: "not_cached",
-        status: 404,
-      });
-    }
+  const seeded = await seedFromCorpus(id);
+  if (seeded) {
     const html = await readFile(paths.page, "utf8");
     return { html, source: sourceOf(id, input, await readJson(paths.meta), { cached: true, seeded: true }) };
   }
-
-  let html;
-  const url = canonicalUrl(id);
-  try {
-    const res = await throttledFetch(url, { accept: "text/html,application/xhtml+xml" });
-    if (res.status === 429 || res.status === 403 || res.status === 401) {
-      throw new ResolveError(
-        `x.com answered ${res.status} for ${url}; it is throttling or blocking logged-out page loads, so try again later`,
-        { code: "blocked", status: 502 },
-      );
-    }
-    if (res.status === 404) {
-      throw new ResolveError(`x.com says post ${id} does not exist (404)`, { code: "not_found", status: 404 });
-    }
-    if (!res.ok) {
-      throw new ResolveError(`x.com answered ${res.status} for ${url}`, { code: "fetch_failed", status: 502 });
-    }
-    html = Buffer.from(await res.arrayBuffer()).toString("utf8");
-  } catch (e) {
-    if (e instanceof ResolveError) throw e;
-    // Offline laptop, DNS failure, TLS error: the corpus is a legitimate
-    // stand-in for the pages it already captured, and the response says so.
-    const seeded = await seedFromCorpus(id);
-    if (!seeded) {
-      throw new ResolveError(`could not fetch ${url}: ${e.message} (and there is no cached page for it)`, {
-        code: "fetch_failed",
-        status: 502,
-      });
-    }
-    warnings.push(`could not fetch ${url} (${e.message}); used the captured corpus page instead`);
-    const cachedHtml = await readFile(paths.page, "utf8");
-    return { html: cachedHtml, source: sourceOf(id, input, await readJson(paths.meta), { cached: true, seeded: true }) };
+  if (offline) {
+    throw new ResolveError(`post ${id} is not in the cache, and the server is offline`, {
+      code: "not_cached",
+      status: 404,
+    });
   }
-
-  const meta = {
-    url,
-    requested: input,
-    id,
-    fetchedAt: new Date().toISOString(),
-    appVersion: html.match(/"appVersion":"([0-9a-f]+)"/)?.[1] ?? null,
-    bytes: html.length,
-  };
-  await savePage(paths, html, meta);
-  return { html, source: sourceOf(id, input, meta, { cached: false }) };
+  throw new ResolveError(
+    "logged-out x.com scraping has been removed; build the WASM resolver (`node tools/ship/build-wasm.mjs`) and supply an official X API v2 bearer token via apiKey / X_API_KEY",
+    { code: "resolver_unavailable", status: 503 },
+  );
 }
 
 function sourceOf(id, input, meta, { cached, seeded = false }) {
@@ -608,27 +559,6 @@ export async function cachedPage(id) {
   const paths = cachePaths(id);
   if (!existsSync(paths.page)) return null;
   return readFile(paths.page, "utf8");
-}
-
-// ---------------------------------------------------------------------------
-// Network, throttled
-// ---------------------------------------------------------------------------
-
-let lastRequestAt = 0;
-
-async function throttledFetch(url, { accept = "*/*" } = {}) {
-  const wait = MIN_GAP_MS - (Date.now() - lastRequestAt);
-  if (wait > 0) await sleep(wait);
-  lastRequestAt = Date.now();
-  return fetch(url, {
-    headers: {
-      "user-agent": UA,
-      accept,
-      "accept-language": "en-US,en;q=0.9",
-      "cache-control": "no-cache",
-    },
-    redirect: "follow",
-  });
 }
 
 // ---------------------------------------------------------------------------

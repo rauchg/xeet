@@ -38,6 +38,7 @@ mod shapes;
 mod svg;
 
 pub use encode::{encode_png, encode_png_best};
+pub(crate) use images::decode_image_with_opacity;
 pub use images::{decode_image, service_box, service_copy, DecodeError, Limits};
 pub use svg::to_svg;
 
@@ -116,6 +117,10 @@ pub struct PreparedImage {
 impl PreparedImage {
     pub fn new(decoded: DecodedImage) -> PreparedImage {
         let opaque = images::is_opaque(&decoded.rgba);
+        Self::with_opacity(decoded, opaque)
+    }
+
+    pub(crate) fn with_opacity(decoded: DecodedImage, opaque: bool) -> PreparedImage {
         PreparedImage {
             decoded,
             opaque,
@@ -128,16 +133,22 @@ impl PreparedImage {
     /// The image as X's image service serves it in a `side` × `side` box,
     /// prepared, built on first use and kept.
     pub(crate) fn service_copy(&self, side: u32) -> Arc<PreparedImage> {
+        {
+            let cache = self.service.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, copy)) = cache.iter().find(|(w, _)| *w == side) {
+                return Arc::clone(copy);
+            }
+        }
+        let built = Arc::new(PreparedImage::new(images::service_copy(
+            &self.decoded,
+            side,
+        )));
         let mut cache = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, copy)) = cache.iter().find(|(w, _)| *w == side) {
             return Arc::clone(copy);
         }
-        let copy = Arc::new(PreparedImage::new(images::service_copy(
-            &self.decoded,
-            side,
-        )));
-        cache.push((side, Arc::clone(&copy)));
-        copy
+        cache.push((side, Arc::clone(&built)));
+        built
     }
 
     /// The straight-alpha pixels.
@@ -272,7 +283,33 @@ fn render(list: &DisplayList, dpr: f32, images: &dyn ImageSource) -> Pixmap {
     };
     let bg = list.background;
     if bg.a > 0 {
-        pm.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
+        let px = if bg.a == 255 {
+            [bg.r, bg.g, bg.b, 255]
+        } else {
+            let a = u32::from(bg.a);
+            [
+                ((u32::from(bg.r) * a + 127) / 255) as u8,
+                ((u32::from(bg.g) * a + 127) / 255) as u8,
+                ((u32::from(bg.b) * a + 127) / 255) as u8,
+                bg.a,
+            ]
+        };
+        let data = pm.data_mut();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = crate::render::native_threads(data.len(), 512 * 1024);
+            if threads > 1 {
+                crate::render::parallel_rows_mut(data, w as usize * 4, threads, |_, _, band| {
+                    band.as_chunks_mut::<4>().0.fill(px);
+                });
+            } else {
+                data.as_chunks_mut::<4>().0.fill(px);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            data.as_chunks_mut::<4>().0.fill(px);
+        }
     }
     let opaque = bg.a == 255;
     let mut r = Renderer {
@@ -280,6 +317,7 @@ fn render(list: &DisplayList, dpr: f32, images: &dyn ImageSource) -> Pixmap {
         dpr,
         images,
         clips: Vec::new(),
+        clip_stack: Vec::new(),
         clip: Clip::None,
     };
     for item in &list.items {
@@ -324,11 +362,152 @@ pub(crate) enum Clip {
     /// are the box's origin on the canvas). The canvas-sized copy the
     /// `tiny_skia` calls want is made on demand, by draws that need one.
     Mask {
-        mask: Box<Mask>,
+        mask: Arc<Mask>,
         left: i32,
         top: i32,
         canvas_mask: Option<Box<Mask>>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ClipMaskKey {
+    bw: u32,
+    bh: u32,
+    bx0: i32,
+    by0: i32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    tl: u32,
+    tr: u32,
+    br: u32,
+    bl: u32,
+    corner: u8,
+    dpr: u32,
+}
+
+fn cached_clip_mask(key: ClipMaskKey, build: impl FnOnce() -> Option<Mask>) -> Option<Arc<Mask>> {
+    use std::collections::{HashMap, VecDeque};
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_ENTRIES: usize = 64;
+    struct Cache {
+        map: HashMap<ClipMaskKey, (Arc<Mask>, usize)>,
+        order: VecDeque<ClipMaskKey>,
+        bytes: usize,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        })
+    });
+    if let Some((m, _)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map
+        .get(&key)
+    {
+        return Some(Arc::clone(m));
+    }
+    let mask = Arc::new(build()?);
+    let size = mask.data().len();
+    if size <= MAX_BYTES / 2 {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((m, _)) = guard.map.get(&key) {
+            return Some(Arc::clone(m));
+        }
+        while (guard.bytes + size > MAX_BYTES || guard.map.len() >= MAX_ENTRIES)
+            && !guard.order.is_empty()
+        {
+            if let Some(old_k) = guard.order.pop_front() {
+                if let Some((_, old_sz)) = guard.map.remove(&old_k) {
+                    guard.bytes = guard.bytes.saturating_sub(old_sz);
+                }
+            }
+        }
+        guard.map.insert(key, (Arc::clone(&mask), size));
+        guard.order.push_back(key);
+        guard.bytes += size;
+    }
+    Some(mask)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StrokeCacheKey {
+    x0: i32,
+    y0: i32,
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    rw: u32,
+    rh: u32,
+    tl: u32,
+    tr: u32,
+    br: u32,
+    bl: u32,
+    corner: u8,
+    dpr: u32,
+    width: u32,
+    color: u32,
+}
+
+type SparseStroke = Vec<(u16, u16, [u8; 4])>;
+
+fn cached_stroke(
+    key: StrokeCacheKey,
+    build: impl FnOnce() -> Option<SparseStroke>,
+) -> Option<Arc<SparseStroke>> {
+    use std::collections::{HashMap, VecDeque};
+    const MAX_BYTES: usize = 8 << 20;
+    const MAX_ENTRIES: usize = 128;
+    struct Cache {
+        map: HashMap<StrokeCacheKey, Arc<SparseStroke>>,
+        order: VecDeque<StrokeCacheKey>,
+        bytes: usize,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        })
+    });
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map
+        .get(&key)
+    {
+        return Some(Arc::clone(hit));
+    }
+    let built = Arc::new(build()?);
+    let size = built.len() * std::mem::size_of::<(u16, u16, [u8; 4])>();
+    if size <= MAX_BYTES / 2 {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.map.get(&key) {
+            return Some(Arc::clone(hit));
+        }
+        while (guard.bytes + size > MAX_BYTES || guard.map.len() >= MAX_ENTRIES)
+            && !guard.order.is_empty()
+        {
+            if let Some(old_k) = guard.order.pop_front() {
+                if let Some(old_v) = guard.map.remove(&old_k) {
+                    guard.bytes = guard
+                        .bytes
+                        .saturating_sub(old_v.len() * std::mem::size_of::<(u16, u16, [u8; 4])>());
+                }
+            }
+        }
+        guard.map.insert(key, Arc::clone(&built));
+        guard.order.push_back(key);
+        guard.bytes += size;
+    }
+    Some(built)
 }
 
 struct Renderer<'a> {
@@ -336,6 +515,7 @@ struct Renderer<'a> {
     dpr: f32,
     images: &'a dyn ImageSource,
     clips: Vec<Shape>,
+    clip_stack: Vec<Clip>,
     clip: Clip,
 }
 
@@ -352,9 +532,7 @@ impl Renderer<'_> {
                 color,
                 width,
             } => {
-                if let Some(path) = shapes::path(shape, self.dpr) {
-                    self.stroke_inset(&path, *color, *width * self.dpr);
-                }
+                self.stroke_inset_shape(shape, *color, *width * self.dpr);
             }
             Item::Glyphs {
                 x,
@@ -376,13 +554,15 @@ impl Renderer<'_> {
             Item::Placeholder { shape, label } => self.placeholder(shape, label),
             Item::PushClip { shape } => {
                 if self.clips.len() < 64 {
+                    let prev = std::mem::replace(&mut self.clip, Clip::None);
+                    self.clip_stack.push(prev);
                     self.clips.push(*shape);
                     self.rebuild_clip();
                 }
             }
             Item::PopClip => {
                 if self.clips.pop().is_some() {
-                    self.rebuild_clip();
+                    self.clip = self.clip_stack.pop().unwrap_or(Clip::None);
                 }
             }
         }
@@ -428,33 +608,41 @@ impl Renderer<'_> {
         // A mask only has to cover the box the clip paths occupy: the
         // intersection is empty outside it by construction, so a clip on a
         // small badge does not cost the whole canvas.
-        let paths: Vec<Path> = self
-            .clips
-            .iter()
-            .filter_map(|s| shapes::path(s, self.dpr))
-            .collect();
-        if paths.is_empty() {
-            // No clip path has an area: an empty stack draws everything.
-            return;
-        }
         let (pm_w, pm_h) = (self.pm.width(), self.pm.height());
         let mut box0 = (0.0f32, 0.0f32);
         let mut box1 = (pm_w as f32, pm_h as f32);
-        for p in &paths {
-            let b = p.bounds();
-            box0 = (box0.0.max(b.left()), box0.1.max(b.top()));
-            box1 = (box1.0.min(b.right()), box1.1.min(b.bottom()));
+        let mut shaped: Vec<(&Shape, Option<Rect>)> = Vec::with_capacity(self.clips.len());
+        let mut paths: Vec<Option<Path>> = Vec::with_capacity(self.clips.len());
+        let mut any_path = false;
+        for s in &self.clips {
+            if let Some(r) = plain_rect(s, self.dpr) {
+                if r.w.is_finite() && r.h.is_finite() && r.w > 0.0 && r.h > 0.0 {
+                    box0 = (box0.0.max(r.x), box0.1.max(r.y));
+                    box1 = (box1.0.min(r.x + r.w), box1.1.min(r.y + r.h));
+                    shaped.push((s, Some(r)));
+                    paths.push(None);
+                    any_path = true;
+                }
+            } else if let Some(p) = shapes::path(s, self.dpr) {
+                let b = p.bounds();
+                box0 = (box0.0.max(b.left()), box0.1.max(b.top()));
+                box1 = (box1.0.min(b.right()), box1.1.min(b.bottom()));
+                shaped.push((s, None));
+                paths.push(Some(p));
+                any_path = true;
+            }
+        }
+        if !any_path {
+            return;
         }
         let bx0 = box0.0.floor().clamp(0.0, pm_w as f32) as i32;
         let by0 = box0.1.floor().clamp(0.0, pm_h as f32) as i32;
         let bx1 = box1.0.ceil().clamp(0.0, pm_w as f32) as i32;
         let by1 = box1.1.ceil().clamp(0.0, pm_h as f32) as i32;
         if bx0 >= bx1 || by0 >= by1 {
-            // Nothing of the clip is on the canvas: a zeroed mask, which the
-            // span math and the canvas-sized copy both treat as "draw nothing".
             if let Some(mask) = Mask::new(1, 1) {
                 self.clip = Clip::Mask {
-                    mask: Box::new(mask),
+                    mask: Arc::new(mask),
                     left: 0,
                     top: 0,
                     canvas_mask: None,
@@ -462,14 +650,76 @@ impl Renderer<'_> {
             }
             return;
         }
-        if let Some(mut mask) = Mask::new((bx1 - bx0) as u32, (by1 - by0) as u32) {
-            mask.invert();
-            let ts = Transform::from_translate(-(bx0 as f32), -(by0 as f32));
-            for p in &paths {
-                mask.intersect_path(p, FillRule::Winding, true, ts);
+        let bw = (bx1 - bx0) as u32;
+        let bh = (by1 - by0) as u32;
+        let (fx0, fy0, fx1, fy1) = (bx0 as f32, by0 as f32, bx1 as f32, by1 as f32);
+        // Drop plain rectangles that completely cover `[bx0..bx1, by0..by1]`
+        // (they have coverage 255 everywhere inside the mask box).
+        let mut active: Vec<usize> = Vec::with_capacity(shaped.len());
+        for (i, &(_, pr)) in shaped.iter().enumerate() {
+            if let Some(r) = pr {
+                if r.x <= fx0 && r.y <= fy0 && r.x + r.w >= fx1 && r.y + r.h >= fy1 {
+                    continue;
+                }
             }
+            active.push(i);
+        }
+        let ts = Transform::from_translate(-fx0, -fy0);
+        let mask_arc = if active.len() == 1 && shaped[active[0]].1.is_none() {
+            let s = shaped[active[0]].0;
+            let key = ClipMaskKey {
+                bw,
+                bh,
+                bx0,
+                by0,
+                x: s.rect.x.to_bits(),
+                y: s.rect.y.to_bits(),
+                w: s.rect.w.to_bits(),
+                h: s.rect.h.to_bits(),
+                tl: s.radii.tl.to_bits(),
+                tr: s.radii.tr.to_bits(),
+                br: s.radii.br.to_bits(),
+                bl: s.radii.bl.to_bits(),
+                corner: match s.corner {
+                    display::CornerShape::Round => 0,
+                    display::CornerShape::Squircle => 1,
+                },
+                dpr: self.dpr.to_bits(),
+            };
+            let p = paths[active[0]].take();
+            cached_clip_mask(key, || {
+                let mut m = Mask::new(bw, bh)?;
+                if let Some(p) = p {
+                    m.fill_path(&p, FillRule::Winding, true, ts);
+                }
+                Some(m)
+            })
+        } else {
+            Mask::new(bw, bh).map(|mut m| {
+                let mut first = true;
+                for i in active {
+                    let p = match paths[i].take() {
+                        Some(p) => Some(p),
+                        None => shaped[i].1.and_then(shapes::rect_path),
+                    };
+                    if let Some(p) = p {
+                        if first {
+                            m.fill_path(&p, FillRule::Winding, true, ts);
+                            first = false;
+                        } else {
+                            m.intersect_path(&p, FillRule::Winding, true, ts);
+                        }
+                    }
+                }
+                if first {
+                    m.invert();
+                }
+                Arc::new(m)
+            })
+        };
+        if let Some(mask) = mask_arc {
             self.clip = Clip::Mask {
-                mask: Box::new(mask),
+                mask,
                 left: bx0,
                 top: by0,
                 canvas_mask: None,
@@ -502,7 +752,7 @@ impl Renderer<'_> {
                     let (left, top) = if empty { (0, 0) } else { (bx0, by0) };
                     let canvas_mask = canvas_from(&mask, left, top, pm_w, pm_h).map(Box::new);
                     Clip::Mask {
-                        mask: Box::new(mask),
+                        mask: Arc::new(mask),
                         left,
                         top,
                         canvas_mask,
@@ -591,10 +841,13 @@ impl Renderer<'_> {
     /// another superellipse. So we stroke with double the width into a scratch
     /// pixmap, masked by the shape, then composite. For circular corners this
     /// is identical to the classic "inner radius = r − width" ring.
-    fn stroke_inset(&mut self, path: &Path, color: Rgba, width: f32) {
+    fn stroke_inset_shape(&mut self, shape: &Shape, color: Rgba, width: f32) {
         if color.a == 0 || !width.is_finite() || width <= 0.0 {
             return;
         }
+        let Some(path) = shapes::path(shape, self.dpr) else {
+            return;
+        };
         let b = path.bounds();
         let left = (b.left() - width - 1.0).floor();
         let top = (b.top() - width - 1.0).floor();
@@ -608,12 +861,108 @@ impl Renderer<'_> {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        // Reject strokes completely outside the active clip before allocating or
+        // consulting the cache, without shifting `(x0, y0)` for visible strokes
+        // so `tiny_skia`'s fixed-point rounding stays bit-identical.
+        let (cx0, cy0, cx1, cy1) = match &self.clip {
+            Clip::None => (x0, y0, x1, y1),
+            Clip::Rect(r) => (
+                x0.max(r.x.floor()),
+                y0.max(r.y.floor()),
+                x1.min((r.x + r.w).ceil()),
+                y1.min((r.y + r.h).ceil()),
+            ),
+            Clip::Mask {
+                mask,
+                left: mx,
+                top: my,
+                ..
+            } => (
+                x0.max(*mx as f32),
+                y0.max(*my as f32),
+                x1.min((*mx + mask.width() as i32) as f32),
+                y1.min((*my + mask.height() as i32) as f32),
+            ),
+        };
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let (ix0, iy0) = (x0 as i32, y0 as i32);
+        if w <= u16::MAX as u32 && h <= u16::MAX as u32 {
+            let key = StrokeCacheKey {
+                x0: ix0,
+                y0: iy0,
+                w,
+                h,
+                x: shape.rect.x.to_bits(),
+                y: shape.rect.y.to_bits(),
+                rw: shape.rect.w.to_bits(),
+                rh: shape.rect.h.to_bits(),
+                tl: shape.radii.tl.to_bits(),
+                tr: shape.radii.tr.to_bits(),
+                br: shape.radii.br.to_bits(),
+                bl: shape.radii.bl.to_bits(),
+                corner: match shape.corner {
+                    display::CornerShape::Round => 0,
+                    display::CornerShape::Squircle => 1,
+                },
+                dpr: self.dpr.to_bits(),
+                width: width.to_bits(),
+                color: u32::from_ne_bytes([color.r, color.g, color.b, color.a]),
+            };
+            if let Some(sparse) = cached_stroke(key, || {
+                let (mut tmp, mut mask) = (SkPixmap::new(w, h)?, Mask::new(w, h)?);
+                let ts = Transform::from_translate(-x0, -y0);
+                mask.fill_path(&path, FillRule::Winding, true, ts);
+                let mut paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+                let stroke = tiny_skia::Stroke {
+                    width: width * 2.0,
+                    ..tiny_skia::Stroke::default()
+                };
+                tmp.stroke_path(&path, &paint, &stroke, ts, Some(&mask));
+                let mut pts = Vec::new();
+                let wu = w as usize;
+                let data = tmp.data().as_chunks::<4>().0;
+                for py in 0..h as usize {
+                    let row = &data[py * wu..(py + 1) * wu];
+                    let mut px = 0;
+                    while px < wu {
+                        if u32::from_ne_bytes(row[px]) == 0 {
+                            px += 1;
+                            while px + 4 <= wu
+                                && (u32::from_ne_bytes(row[px])
+                                    | u32::from_ne_bytes(row[px + 1])
+                                    | u32::from_ne_bytes(row[px + 2])
+                                    | u32::from_ne_bytes(row[px + 3]))
+                                    == 0
+                            {
+                                px += 4;
+                            }
+                            continue;
+                        }
+                        let sp = row[px];
+                        if sp[3] != 0 {
+                            pts.push((py as u16, px as u16, sp));
+                        }
+                        px += 1;
+                    }
+                }
+                Some(pts)
+            }) {
+                self.blit_sparse_rgba(&sparse, w, h, ix0, iy0);
+                return;
+            }
+        }
         let (Some(mut tmp), Some(mut mask)) = (SkPixmap::new(w, h), Mask::new(w, h)) else {
             return;
         };
         let ts = Transform::from_translate(-x0, -y0);
-        mask.fill_path(path, FillRule::Winding, true, ts);
+        mask.fill_path(&path, FillRule::Winding, true, ts);
         let mut paint = Paint {
             anti_alias: true,
             ..Paint::default()
@@ -623,8 +972,89 @@ impl Renderer<'_> {
             width: width * 2.0,
             ..tiny_skia::Stroke::default()
         };
-        tmp.stroke_path(path, &paint, &stroke, ts, Some(&mask));
-        self.blit_rgba(tmp.data(), w, h, x0 as i32, y0 as i32, Rgba::WHITE);
+        tmp.stroke_path(&path, &paint, &stroke, ts, Some(&mask));
+        self.blit_rgba(tmp.data(), w, h, ix0, iy0, Rgba::WHITE);
+    }
+
+    /// Blends a sparse list of non-zero premultiplied `(dy, dx, rgba)` pixels,
+    /// matching `blit_rgba(..., Rgba::WHITE)` bit-for-bit without scanning empty
+    /// stroke interiors.
+    fn blit_sparse_rgba(
+        &mut self,
+        pts: &[(u16, u16, [u8; 4])],
+        w: u32,
+        h: u32,
+        left: i32,
+        top: i32,
+    ) {
+        if pts.is_empty() {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.span(left, top, w, h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let Renderer { pm, clip, .. } = self;
+        let (mask, m_left, m_top) = match clip {
+            Clip::Mask {
+                mask,
+                left: mx,
+                top: my,
+                ..
+            } => (Some(&**mask), *mx, *my),
+            _ => (None, 0, 0),
+        };
+        let mw = mask.map_or(0, |m| m.width() as usize);
+        let pm_w = pm.width() as usize;
+        let data = pm.data_mut();
+        for &(dy, dx, sp) in pts {
+            let py = top + dy as i32;
+            if py < y0 || py >= y1 {
+                continue;
+            }
+            let px = left + dx as i32;
+            if px < x0 || px >= x1 {
+                continue;
+            }
+            let di = (py as usize * pm_w + px as usize) * 4;
+            if let Some(m) = mask {
+                let scale = m.data()[(py - m_top) as usize * mw + (px - m_left) as usize] as u32;
+                if scale == 0 {
+                    continue;
+                }
+                let sa = (sp[3] as u32 * scale + 127) / 255;
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 {
+                    data[di..di + 4].copy_from_slice(&sp);
+                } else {
+                    let inv = 255 - sa;
+                    for k in 0..3 {
+                        let s = (sp[k] as u32 * scale + 127) / 255;
+                        data[di + k] = (s + (data[di + k] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                    data[di + 3] = (sa + (data[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            } else {
+                let sa = sp[3];
+                if sa == 255 {
+                    data[di..di + 4].copy_from_slice(&sp);
+                } else {
+                    let inv = 255 - sa as u32;
+                    data[di] = (sp[0] as u32 + (data[di] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 1] =
+                        (sp[1] as u32 + (data[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 2] =
+                        (sp[2] as u32 + (data[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 3] = if data[di + 3] == 255 {
+                        255
+                    } else {
+                        (sa as u32 + (data[di + 3] as u32 * inv + 127) / 255).min(255) as u8
+                    };
+                }
+            }
+        }
     }
 
     fn fill_shader(&mut self, path: &Path, shader: tiny_skia::Shader, rule: FillRule) {
@@ -860,20 +1290,42 @@ impl Renderer<'_> {
         let span_w = (x1 - x0) as usize;
         let sx0 = (x0 - left) as usize;
 
-        // Fast path: unmasked sprite at full item alpha (every normal emoji draw).
+        // Fast path: unmasked sprite at full item alpha (emoji draws and inset strokes).
         if mask.is_none() && alpha == 255 {
             for py in y0..y1 {
                 let s_off = ((py - top) as usize * w as usize + sx0) * 4;
                 let d_off = (py as usize * pm_w + x0 as usize) * 4;
                 let src_row = src[s_off..s_off + span_w * 4].as_chunks::<4>().0;
                 let dst_row = data[d_off..d_off + span_w * 4].as_chunks_mut::<4>().0;
-                for (sp, dp) in src_row.iter().zip(dst_row) {
-                    let sa = sp[3];
-                    if sa == 0 {
+                let mut i = 0;
+                while i + 2 <= span_w {
+                    if u32::from_ne_bytes(src_row[i]) == 0
+                        && u32::from_ne_bytes(src_row[i + 1]) == 0
+                    {
+                        i += 2;
                         continue;
                     }
+                    break;
+                }
+                while i < span_w {
+                    let sp = src_row[i];
+                    let sa = sp[3];
+                    if sa == 0 {
+                        i += 1;
+                        while i + 4 <= span_w
+                            && (u32::from_ne_bytes(src_row[i])
+                                | u32::from_ne_bytes(src_row[i + 1])
+                                | u32::from_ne_bytes(src_row[i + 2])
+                                | u32::from_ne_bytes(src_row[i + 3]))
+                                == 0
+                        {
+                            i += 4;
+                        }
+                        continue;
+                    }
+                    let dp = &mut dst_row[i];
                     if sa == 255 {
-                        *dp = *sp;
+                        *dp = sp;
                     } else {
                         let inv = 255 - sa as u32;
                         dp[0] = (sp[0] as u32 + (dp[0] as u32 * inv + 127) / 255).min(255) as u8;
@@ -885,6 +1337,7 @@ impl Renderer<'_> {
                             (sa as u32 + (dp[3] as u32 * inv + 127) / 255).min(255) as u8
                         };
                     }
+                    i += 1;
                 }
             }
             return;

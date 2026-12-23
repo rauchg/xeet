@@ -24,7 +24,7 @@
 //      affiliate carousel.
 //
 // Usage:
-//   node tools/ship/upstream-canary.mjs [--report path.md] [--strict-lock]
+//   node tools/ship/upstream-canary.mjs [--report path.md] [--strict-lock] [--ssr]
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -39,6 +39,7 @@ const UA =
 
 const args = process.argv.slice(2);
 const strictLock = args.includes("--strict-lock");
+const checkSsr = args.includes("--ssr");
 const reportIdx = args.indexOf("--report");
 const reportPath = reportIdx >= 0 ? args[reportIdx + 1] : null;
 
@@ -392,20 +393,30 @@ const domProbes = [
   },
 ];
 
-for (const probe of domProbes) {
-  try {
-    const html = probe.url ? await fetchText(probe.url) : null;
-    const problem = await probe.check(html);
-    record(!problem, probe.name, problem ?? "");
-  } catch (e) {
-    record(false, probe.name, e.message);
-  }
+if (checkSsr) {
+  const domResults = await Promise.all(
+    domProbes.map(async (probe) => {
+      try {
+        const html = probe.url ? await fetchText(probe.url) : null;
+        const problem = await probe.check(html);
+        return { ok: !problem, name: probe.name, detail: problem ?? "" };
+      } catch (e) {
+        return { ok: false, name: probe.name, detail: e.message };
+      }
+    }),
+  );
+  for (const r of domResults) record(r.ok, r.name, r.detail);
+} else {
+  notices.push(
+    "logged-out x.com SSR post-body probes skipped (retired in favor of official X API v2; pass --ssr to run them)",
+  );
 }
 
-// --- 3. Live `xeet.resolve()` check (when WASM bundle is built) -------------
-if (existsSync(WASM_PATH)) {
+// --- 3. Live `xeet.resolve()` check (when WASM bundle + X API key are present)
+const apiKey = (process.env.X_API_KEY ?? process.env.X_BEARER_TOKEN ?? "").trim();
+if (existsSync(WASM_PATH) && apiKey) {
   const { loadXeet } = await import("../../packages/xeet/src/node.js");
-  const xeet = await loadXeet();
+  const xeet = await loadXeet({ lazy: true });
   const cases = [
     { name: "resolve root text", url: "https://x.com/jack/status/20", check: (p) => p.author.handle.toLowerCase() === "jack" && p.media.length === 0 },
     { name: "resolve note_tweet long post", url: "https://x.com/karpathy/status/2116957135661945283", check: (p) => Boolean(p.longPostBody) && p.media.length === 1 },
@@ -417,16 +428,21 @@ if (existsSync(WASM_PATH)) {
     { name: "resolve 20-image carousel", url: "https://x.com/justinbieber/status/2120954896363200630", check: (p) => p.media.length === 20 },
     { name: "resolve 20-strip + affiliate", url: "https://x.com/ciguleva/status/2121073443533881486", check: (p) => p.media.length === 20 && p.author.affiliate?.name === "Restream" },
   ];
-  for (const c of cases) {
-    try {
-      const res = await xeet.resolve(c.url, { media: false });
-      record(Boolean(res?.post && c.check(res.post)), `xeet.resolve: ${c.name}`);
-    } catch (e) {
-      record(false, `xeet.resolve: ${c.name}`, e.message);
-    }
-  }
-} else {
+  const resolveResults = await Promise.all(
+    cases.map(async (c) => {
+      try {
+        const res = await xeet.resolve(c.url, { media: false, apiKey });
+        return { ok: Boolean(res?.post && c.check(res.post)), name: `xeet.resolve: ${c.name}`, detail: "" };
+      } catch (e) {
+        return { ok: false, name: `xeet.resolve: ${c.name}`, detail: e.message };
+      }
+    }),
+  );
+  for (const r of resolveResults) record(r.ok, r.name, r.detail);
+} else if (!existsSync(WASM_PATH)) {
   notices.push("packages/xeet/wasm not built in this environment; skipped WASM xeet.resolve step");
+} else {
+  notices.push("X_API_KEY/X_BEARER_TOKEN not set; skipped live official X API xeet.resolve step");
 }
 
 if (reportPath) {
@@ -438,7 +454,7 @@ if (reportPath) {
     ...(notices.length ? ["", "### Version / Hash Rotations (informational)", ...notices.map((n) => `- ${n}`)] : []),
     ...(failures.length
       ? ["", "### Drift / Contract Failures", ...failures.map((f) => `- **FAIL**: ${f}`)]
-      : ["", "All CSS tokens, SSR layout formulas, and `xeet.resolve` contracts match live X."]),
+      : ["", "All enabled CSS token and `xeet.resolve` contracts match live X."]),
     "",
   ];
   writeFileSync(reportPath, lines.join("\n"));

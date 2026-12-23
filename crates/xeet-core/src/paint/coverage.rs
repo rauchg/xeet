@@ -111,110 +111,154 @@ fn mask_with(path: &Path, w: u32, h: u32, subsamples: u32, even_odd: bool) -> Op
     let weight = 1.0 / subsamples as f32;
     let count = subsamples as i32;
     let mut out = vec![0u8; wu * h as usize];
-    // One row at a time: fractional coverage per column, plus the integer
-    // "this pixel is fully covered" deltas that a span's interior adds in O(1).
-    let mut acc = vec![0.0f32; wu];
-    let mut full = vec![0i32; wu + 1];
-    let mut xs: Vec<(f32, i32)> = Vec::with_capacity(16);
-    let mut active: Vec<usize> = Vec::with_capacity(16);
-    let mut next = 0usize;
+    // Reuse per-row scratch buffers across calls on the same thread.
+    struct Scratch {
+        acc: Vec<f32>,
+        full: Vec<i32>,
+        xs: Vec<(f32, i32)>,
+        active: Vec<usize>,
+    }
+    std::thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch {
+            acc: Vec::new(),
+            full: Vec::new(),
+            xs: Vec::with_capacity(16),
+            active: Vec::with_capacity(16),
+        });
+    }
     let mut nonempty = false;
-    for iy in 0..h {
-        let ry0 = iy as f32;
-        let ry1 = ry0 + 1.0;
-        // Only segments that can touch this row stay active, in `lo_y` order.
-        while next < segs.len() && segs[next].lo_y < ry1 {
-            active.push(next);
-            next += 1;
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.acc.len() < wu {
+            s.acc.resize(wu, 0.0);
         }
-        active.retain(|&i| segs[i].hi_y > ry0);
-        if active.is_empty() {
-            continue;
+        if s.full.len() < wu + 1 {
+            s.full.resize(wu + 1, 0);
         }
-        // Vertical segments that span the whole row cross every subsample at
-        // the same place, so one evaluation stands in for all of them.
-        let mut simple = true;
-        for &i in &active {
-            let s = &segs[i];
-            if !s.vertical || s.lo_y > ry0 || s.hi_y < ry1 {
-                simple = false;
-                break;
+        let Scratch {
+            acc,
+            full,
+            xs,
+            active,
+        } = &mut *s;
+        active.clear();
+        let mut next = 0usize;
+        for iy in 0..h {
+            let ry0 = iy as f32;
+            let ry1 = ry0 + 1.0;
+            while next < segs.len() && segs[next].lo_y < ry1 {
+                active.push(next);
+                next += 1;
             }
-        }
-        // The columns this row touched, as `[lo, hi]`; untouched ones stay 0.
-        let mut touched = (usize::MAX, 0usize);
-        if simple {
-            xs.clear();
-            for &i in &active {
-                xs.push((segs[i].x0, segs[i].dir));
+            active.retain(|&i| segs[i].hi_y > ry0);
+            if active.is_empty() {
+                continue;
             }
-            if xs.len() >= 2 {
-                sort_xs(&mut xs);
-                add_spans(
-                    &mut acc,
-                    &mut full,
-                    wu,
-                    &mut touched,
-                    &xs,
-                    1.0,
-                    count,
-                    even_odd,
-                );
-            }
-        } else {
-            for k in 0..subsamples {
-                let y = ry0 + (k as f32 + 0.5) * weight;
-                xs.clear();
-                for &i in &active {
-                    let s = &segs[i];
-                    // Half-open in y: a segment contributes to the rows it
-                    // covers, exactly once, so vertices and horizontal
-                    // segments cannot double count.
-                    if y < s.lo_y || y >= s.hi_y {
-                        continue;
-                    }
-                    let x = s.x0 + s.dx * ((y - s.y0) * s.inv_dy);
-                    xs.push((x, s.dir));
+            let mut simple = true;
+            for &i in active.iter() {
+                let seg = &segs[i];
+                if !seg.vertical || seg.lo_y > ry0 || seg.hi_y < ry1 {
+                    simple = false;
+                    break;
                 }
-                if xs.len() < 2 {
+            }
+            // Fast path: two vertical edges spanning the full row (the interior
+            // of every rounded rectangle, squircle, and circle). Matches
+            // `add_spans` + sweep without touching `acc`/`full` per column.
+            if simple && active.len() == 2 {
+                let s0 = &segs[active[0]];
+                let s1 = &segs[active[1]];
+                let ((xa, da), (xb, db)) = if s0.x0 <= s1.x0 {
+                    ((s0.x0, s0.dir), (s1.x0, s1.dir))
+                } else {
+                    ((s1.x0, s1.dir), (s0.x0, s0.dir))
+                };
+                if inside(da, even_odd) && !inside(da + db, even_odd) {
+                    if xa.is_finite() && xb.is_finite() && xb > xa {
+                        let first = xa.floor().max(0.0) as usize;
+                        let last = (xb.floor().max(0.0) as usize).min(wu - 1);
+                        if first <= last {
+                            let row = iy as usize * wu;
+                            if first == last {
+                                let cov = ((first + 1) as f32).min(xb) - (first as f32).max(xa);
+                                if cov > 0.0 {
+                                    let v = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    out[row + first] = v;
+                                    nonempty |= v != 0;
+                                }
+                            } else {
+                                let cov_l = (first + 1) as f32 - (first as f32).max(xa);
+                                if cov_l > 0.0 {
+                                    let v = (cov_l.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    out[row + first] = v;
+                                    nonempty |= v != 0;
+                                }
+                                if last > first + 1 {
+                                    out[row + first + 1..row + last].fill(255);
+                                    nonempty = true;
+                                }
+                                let cov_r = ((last + 1) as f32).min(xb) - last as f32;
+                                if cov_r > 0.0 {
+                                    let v = (cov_r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    out[row + last] = v;
+                                    nonempty |= v != 0;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                sort_xs(&mut xs);
-                add_spans(
-                    &mut acc,
-                    &mut full,
-                    wu,
-                    &mut touched,
-                    &xs,
-                    weight,
-                    1,
-                    even_odd,
-                );
             }
-        }
-        if touched.0 > touched.1 {
-            continue;
-        }
-        let row = iy as usize * wu;
-        let mut running = 0i32;
-        for c in touched.0..=touched.1 {
-            running += full[c];
-            // `weight` is a power of two, so a count times `weight` is exactly
-            // the sum of that many `weight` additions.
-            let v = if running == count && acc[c] == 0.0 {
-                255
+            let mut touched = (usize::MAX, 0usize);
+            if simple {
+                xs.clear();
+                for &i in active.iter() {
+                    xs.push((segs[i].x0, segs[i].dir));
+                }
+                if xs.len() >= 2 {
+                    sort_xs(xs);
+                    add_spans(acc, full, wu, &mut touched, xs, 1.0, count, even_odd);
+                }
             } else {
-                let a = acc[c] + (running as f32) * weight;
-                (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-            };
-            out[row + c] = v;
-            nonempty |= v != 0;
-            acc[c] = 0.0;
-            full[c] = 0;
+                for k in 0..subsamples {
+                    let y = ry0 + (k as f32 + 0.5) * weight;
+                    xs.clear();
+                    for &i in active.iter() {
+                        let seg = &segs[i];
+                        if y < seg.lo_y || y >= seg.hi_y {
+                            continue;
+                        }
+                        let x = seg.x0 + seg.dx * ((y - seg.y0) * seg.inv_dy);
+                        xs.push((x, seg.dir));
+                    }
+                    if xs.len() < 2 {
+                        continue;
+                    }
+                    sort_xs(xs);
+                    add_spans(acc, full, wu, &mut touched, xs, weight, 1, even_odd);
+                }
+            }
+            if touched.0 > touched.1 {
+                continue;
+            }
+            let row = iy as usize * wu;
+            let mut running = 0i32;
+            for c in touched.0..=touched.1 {
+                running += full[c];
+                let v = if running == count && acc[c] == 0.0 {
+                    255
+                } else {
+                    let a = acc[c] + (running as f32) * weight;
+                    (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                };
+                out[row + c] = v;
+                nonempty |= v != 0;
+                acc[c] = 0.0;
+                full[c] = 0;
+            }
+            full[touched.1 + 1] = 0;
         }
-        // The closing delta sits one past the last touched column.
-        full[touched.1 + 1] = 0;
-    }
+    });
     nonempty.then_some(out)
 }
 

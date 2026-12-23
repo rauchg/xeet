@@ -12,13 +12,14 @@
 //! {"post":{…,"links":{"https://t.co/jO01BMGwXr":{…}}},"links":{…}}
 //! ```
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 
 use xeet_resolve::{Options, Resolved};
 
 use super::*;
 
 const KNOWN: &[&str] = &[
+    "api-key",
     "media",
     "no-media",
     "width",
@@ -60,7 +61,15 @@ pub fn run(argv: &[String]) -> u8 {
         return EXIT_USAGE;
     };
     let mut opts = Options::default();
+    opts.api_key = args
+        .value("api-key")
+        .map(str::to_string)
+        .or_else(|| std::env::var("X_API_KEY").ok())
+        .or_else(|| std::env::var("X_BEARER_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     opts.media = args.has("media") && !args.has("no-media");
+    opts.refresh = args.has("refresh");
     opts.limits = match limits(&args) {
         Ok(limits) => limits,
         Err(message) => {
@@ -138,13 +147,7 @@ pub fn run(argv: &[String]) -> u8 {
                     eprintln!("resolve: {} ms", elapsed.as_millis());
                 }
             }
-            let body = render_json(&resolved);
-            let text = if args.has("compact") {
-                body.to_string()
-            } else {
-                serde_json::to_string_pretty(&body).unwrap_or_default()
-            };
-            match write_stdout(&text) {
+            match write_resolved(&resolved, args.has("compact")) {
                 Ok(()) => EXIT_OK,
                 Err(message) => {
                     eprintln!("xeet resolve: {message}");
@@ -219,21 +222,19 @@ fn read_source(args: &Args) -> Option<String> {
     Some(argument.clone())
 }
 
-fn write_stdout(text: &str) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.write_all(b"\n"))
+/// Streams `Resolved` straight to stdout without building an intermediate
+/// `serde_json::Value` DOM (which would duplicate multi-megabyte base64 blobs).
+fn write_resolved(resolved: &Resolved, compact: bool) -> Result<(), String> {
+    let stdout = std::io::stdout().lock();
+    let mut writer = BufWriter::with_capacity(64 * 1024, stdout);
+    let write_res = if compact {
+        serde_json::to_writer(&mut writer, resolved)
+    } else {
+        serde_json::to_writer_pretty(&mut writer, resolved)
+    };
+    write_res.map_err(|error| format!("could not serialize JSON: {error}"))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
         .map_err(|error| format!("could not write to stdout: {error}"))
-}
-
-/// The wire shape the wrappers return, so a CLI run and an HTTP call compare.
-fn render_json(resolved: &Resolved) -> serde_json::Value {
-    serde_json::json!({
-        "post": resolved.post,
-        "links": resolved.links,
-        "media": resolved.media,
-        "source": resolved.source,
-        "warnings": resolved.warnings,
-    })
 }

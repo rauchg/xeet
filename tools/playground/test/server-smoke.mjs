@@ -300,6 +300,119 @@ async function startFixture() {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return res.end(FIXTURE_PAGE);
     }
+    if (path.startsWith("/2/tweets")) {
+      if (req.headers.authorization !== "Bearer smoke-token") {
+        res.writeHead(401, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ title: "Unauthorized", detail: "missing bearer token" }));
+      }
+      const base = `http://${fixtureHostFor(req)}`;
+      const parsed = new URL(req.url ?? "/", "http://fixture");
+      const map = new Map([
+        [
+          NESTED_QUOTER_ID,
+          {
+            data: {
+              id: NESTED_QUOTER_ID,
+              text: "Tesla has officially started construction",
+              created_at: "2025-11-10T04:46:40.000Z",
+              author_id: "42",
+              attachments: { media_keys: ["3_quoter"] },
+              referenced_tweets: [{ type: "quoted", id: NESTED_INNER_ID }],
+            },
+            includes: {
+              tweets: [
+                {
+                  id: NESTED_INNER_ID,
+                  text: "Tesla has started the Earthworks for Project X",
+                  created_at: "2025-11-09T14:53:20.000Z",
+                  author_id: "24",
+                  attachments: { media_keys: ["7_inner"] },
+                },
+              ],
+              users: [
+                { id: "42", name: "Quoter", username: "quoter", profile_image_url: `${base}/avatar.jpg` },
+                {
+                  id: "24",
+                  name: "SERobinsonJr",
+                  username: "SERobinsonJr",
+                  profile_image_url: `${base}/avatar2.jpg`,
+                  affiliation: { description: "Fixture Org", badge_url: `${base}/badge.jpg` },
+                },
+              ],
+              media: [
+                { media_key: "3_quoter", type: "photo", url: `${base}/media/quoter.jpg`, width: 1600, height: 900 },
+                {
+                  media_key: "7_inner",
+                  type: "video",
+                  preview_image_url: `${base}/media/inner.jpg`,
+                  width: 2560,
+                  height: 1440,
+                  duration_ms: 42500,
+                },
+              ],
+            },
+          },
+        ],
+        [
+          ATTACH_POST_ID,
+          {
+            data: {
+              id: ATTACH_POST_ID,
+              text: "the original fixture post",
+              created_at: "2025-11-05T22:00:00.000Z",
+              author_id: "10",
+              attachments: { media_keys: ["7_attach"] },
+            },
+            includes: {
+              users: [{ id: "10", name: "Fixture", username: "cursor_ai", profile_image_url: `${base}/avatar2.jpg`, verified_type: "blue" }],
+              media: [{ media_key: "7_attach", type: "video", preview_image_url: `${base}/media/attach-poster.jpg`, width: 1280, height: 720, duration_ms: 42000, alt_text: "a fixture video" }],
+            },
+          },
+        ],
+        [
+          CREDIT_POST_ID,
+          {
+            data: {
+              id: CREDIT_POST_ID,
+              text: "the original fixture post",
+              created_at: "2025-11-05T22:00:00.000Z",
+              author_id: "11",
+              attachments: { media_keys: ["7_attach"], media_source_tweet_id: ["5555"] },
+            },
+            includes: {
+              tweets: [{ id: "5555", text: "source", author_id: "4242" }],
+              users: [
+                { id: "11", name: "Fixture", username: "espn", profile_image_url: `${base}/avatar2.jpg`, verified_type: "blue" },
+                { id: "4242", name: "NFL", username: "NFL", profile_image_url: `${base}/avatar.jpg`, verified_type: "business" },
+              ],
+              media: [{ media_key: "7_attach", type: "video", preview_image_url: `${base}/media/attach-poster.jpg`, width: 1280, height: 720, duration_ms: 42000 }],
+            },
+          },
+        ],
+      ]);
+      const id = path.startsWith("/2/tweets/") ? path.slice("/2/tweets/".length) : null;
+      if (id && map.has(id)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(map.get(id)));
+      }
+      if (path === "/2/tweets") {
+        const ids = (parsed.searchParams.get("ids") ?? "").split(",").filter(Boolean);
+        const data = [];
+        const includes = { tweets: [], users: [], media: [], polls: [] };
+        for (const itemId of ids) {
+          const entry = map.get(itemId);
+          if (!entry) continue;
+          data.push(entry.data);
+          for (const k of ["tweets", "users", "media", "polls"]) {
+            if (entry.includes?.[k]) includes[k].push(...entry.includes[k]);
+          }
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ data, includes }));
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ errors: [{ type: "https://api.twitter.com/2/problems/resource-not-found", detail: "not found" }] }));
+    }
     if (path === `/i/status/${ATTACH_POST_ID}` || path === `/i/status/${CREDIT_POST_ID}`) {
       const base = `http://${fixtureHostFor(req)}`;
       const credit = path.endsWith(CREDIT_POST_ID);
@@ -515,9 +628,9 @@ async function checkResolveLinksRoute(fixture, linkUrl) {
   });
   // The route's resolver is the Rust library; it reads the same test seam from
   // the environment (`XEET_LINKS_ALLOW_PRIVATE` / `XEET_LINKS_HOST_MAP`).
-  process.env.XEET_LINKS_ALLOW_PRIVATE = `127.0.0.1,${fixture.host},x.com`;
-  process.env.XEET_LINKS_HOST_MAP = `${fixture.host}=127.0.0.1:${fixture.port},x.com=127.0.0.1:${fixture.port}`;
-  const api = (await import(join(ROOT, "api", "playground-resolve.mjs"))).default;
+  process.env.XEET_LINKS_ALLOW_PRIVATE = `127.0.0.1,${fixture.host},api.x.com,x.com`;
+  process.env.XEET_LINKS_HOST_MAP = `${fixture.host}=127.0.0.1:${fixture.port},api.x.com=127.0.0.1:${fixture.port},x.com=127.0.0.1:${fixture.port}`;
+  const api = (await import(join(ROOT, "app", "_lib", "playground-resolve-server.js"))).default;
   const call = async (path, body) => {
     const response = await api.fetch(
       new Request(`http://localhost/_playground${path}`, {
@@ -704,12 +817,14 @@ async function main() {
     // ports; the fixture is both, so the test names it and maps it. `x.com` is
     // mapped too: a post URL is fetched from `https://x.com/i/status/<id>`
     // whatever host it was written with.
-    XEET_LINKS_ALLOW_PRIVATE: `127.0.0.1,${fixture.host},x.com,pbs.twimg.com,video.twimg.com`,
+    XEET_LINKS_ALLOW_PRIVATE: `127.0.0.1,${fixture.host},api.x.com,x.com,pbs.twimg.com,video.twimg.com`,
     XEET_LINKS_HOST_MAP:
       `${fixture.host}=127.0.0.1:${fixture.port},` +
+      `api.x.com=127.0.0.1:${fixture.port},` +
       `x.com=127.0.0.1:${fixture.port},` +
       `pbs.twimg.com=127.0.0.1:${fixture.port},` +
       `video.twimg.com=127.0.0.1:${fixture.port}`,
+    X_API_KEY: "smoke-token",
     // A fixture URL must never be answered from (or left in) the playground's
     // real card cache.
     XEET_LINKS_CACHE_DIR: join(CACHE, "links-fixture"),

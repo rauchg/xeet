@@ -102,13 +102,23 @@ fn check(w: u32, h: u32, limits: &Limits) -> Result<(), DecodeError> {
 
 /// Decodes PNG, JPEG or WebP bytes into straight-alpha RGBA.
 pub fn decode_image(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, DecodeError> {
+    decode_image_with_opacity(bytes, limits).map(|(img, _)| img)
+}
+
+/// Decodes PNG, JPEG or WebP bytes and reports whether every pixel is opaque,
+/// avoiding a full RGBA alpha scan for formats without an alpha channel (JPEG,
+/// RGB/grayscale PNG, opaque WebP).
+pub(crate) fn decode_image_with_opacity(
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<(super::DecodedImage, bool), DecodeError> {
     if bytes.len() < 12 {
         return Err(DecodeError::Malformed);
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes, limits)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        decode_jpeg(bytes, limits)
+        decode_jpeg(bytes, limits).map(|img| (img, true))
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         decode_webp(bytes, limits)
     } else {
@@ -116,7 +126,7 @@ pub fn decode_image(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage
     }
 }
 
-fn decode_png(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, DecodeError> {
+fn decode_png(bytes: &[u8], limits: &Limits) -> Result<(super::DecodedImage, bool), DecodeError> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     // Expand palette and tRNS to RGBA, strip 16-bit to 8-bit: everything the
     // display can use, in one pass, without a second buffer.
@@ -125,58 +135,69 @@ fn decode_png(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, Deco
     );
     let mut reader = decoder.read_info().map_err(|_| DecodeError::Malformed)?;
     let info = reader.info();
+    let had_alpha = matches!(
+        info.color_type,
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+    ) || info.trns.is_some();
     check(info.width, info.height, limits)?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let frame = reader
         .next_frame(&mut buf)
         .map_err(|_| DecodeError::Malformed)?;
     let (w, h) = (frame.width, frame.height);
-    let rgba = match frame.color_type {
+    let (rgba, opaque) = match frame.color_type {
         png::ColorType::Rgba => {
             buf.truncate(frame.buffer_size());
-            buf
+            let opaque = !had_alpha || is_opaque(&buf);
+            (buf, opaque)
         }
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
             for px in buf[..frame.buffer_size()].as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
-            out
+            (out, true)
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            let mut opaque = true;
             for px in buf[..frame.buffer_size()].as_chunks::<2>().0 {
+                opaque &= px[1] == 255;
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
-            out
+            (out, opaque)
         }
         png::ColorType::Grayscale => {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
             for &v in &buf[..frame.buffer_size()] {
                 out.extend_from_slice(&[v, v, v, 255]);
             }
-            out
+            (out, true)
         }
         png::ColorType::Indexed => return Err(DecodeError::Malformed),
     };
     if rgba.len() != w as usize * h as usize * 4 {
         return Err(DecodeError::Malformed);
     }
-    Ok(super::DecodedImage {
-        width: w,
-        height: h,
-        rgba,
-    })
+    Ok((
+        super::DecodedImage {
+            width: w,
+            height: h,
+            rgba,
+        },
+        opaque,
+    ))
 }
 
 fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, DecodeError> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::options::DecoderOptions;
     let mut opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
     opts = opts
         .set_max_width(limits.max_dimension as usize)
         .set_max_height(limits.max_dimension as usize);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
     // Parse the header first: until it is parsed the decoder cannot say how
     // big the output will be, and a zero-length buffer would silently fail.
     decoder
@@ -205,7 +226,7 @@ fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, Dec
     })
 }
 
-fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, DecodeError> {
+fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<(super::DecodedImage, bool), DecodeError> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|_| DecodeError::Malformed)?;
     let (w, h) = decoder.dimensions();
@@ -219,11 +240,12 @@ fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, Dec
         .read_image(&mut raw)
         .map_err(|_| DecodeError::Malformed)?;
     let pixels = w as usize * h as usize;
-    let rgba = if decoder.has_alpha() {
+    let (rgba, opaque) = if decoder.has_alpha() {
         if raw.len() != pixels * 4 {
             return Err(DecodeError::Malformed);
         }
-        raw
+        let opaque = is_opaque(&raw);
+        (raw, opaque)
     } else {
         if raw.len() != pixels * 3 {
             return Err(DecodeError::Malformed);
@@ -232,13 +254,16 @@ fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<super::DecodedImage, Dec
         for px in raw.as_chunks::<3>().0 {
             out.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
-        out
+        (out, true)
     };
-    Ok(super::DecodedImage {
-        width: w,
-        height: h,
-        rgba,
-    })
+    Ok((
+        super::DecodedImage {
+            width: w,
+            height: h,
+            rgba,
+        },
+        opaque,
+    ))
 }
 
 // ------------------------------------------------------------------- drawing
@@ -351,6 +376,14 @@ pub(crate) fn draw(
         return;
     }
 
+    // Only the visible part of the sprite is sampled: outside the canvas or the
+    // clip nothing is written, so check visibility before building the mip
+    // pyramid, coverage mask, or per-pixel taps.
+    let (x0, y0, x1, y1) = r.span(left, top, w as u32, h as u32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
     // The sampler picks the mip level whose texels are nearest a destination
     // pixel (Skia's `kLow`), then hands out premultiplied texels: borrowed
     // straight from the source when it is opaque, which is the common case.
@@ -358,116 +391,453 @@ pub(crate) fn draw(
         Some(p) => Sampling::prepared(p, s),
         None => Sampling::plain(&src.rgba, src.width, src.height, s),
     };
+    let opaque_src = sampling.opaque;
     let (lw, lh, texels) = sampling.texels();
-    // Device pixels per sampled texel: source→device scale times the level's
-    // power-of-two reduction.
+    let lwu = lw as usize;
+    let src_px = texels.as_chunks::<4>().0;
+    debug_assert_eq!(src_px.len(), lwu * lh as usize);
     let step = s * (1u32 << sampling.level) as f32;
     let ox = dst.x - off_x;
     let oy = dst.y - off_y;
-    let cols: Vec<Tap> = (0..w)
+    let cols: Vec<Tap> = (x0 - left..x1 - left)
         .map(|i| Tap::new((left as f32 + i as f32 + 0.5 - ox) / step, lw))
         .collect();
-    let rows: Vec<Tap> = (0..h)
+    let rows: Vec<Tap> = (y0 - top..y1 - top)
         .map(|j| Tap::new((top as f32 + j as f32 + 0.5 - oy) / step, lh))
         .collect();
 
-    // Rounded corners and squircles: coverage per sprite pixel.
+    // Rounded corners and squircles: coverage per sprite pixel (cached by exact shape).
     let coverage = coverage_mask(shape, dpr, w, h, left, top);
-    let cov: Option<&[u8]> = coverage.as_deref();
+    let cov: Option<&[u8]> = coverage.as_ref().map(|v| v.as_slice());
 
-    // Only the visible part of the sprite is sampled: outside the canvas or the
-    // clip nothing is written, so the block is clamped before the loop and the
-    // per-pixel taps are computed for the columns and rows that survive.
-    let (x0, y0, x1, y1) = r.span(left, top, w as u32, h as u32);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    // Borrow the canvas and the clip together: no mask clone per draw.
     let Renderer { pm, clip, .. } = r;
-    let (mask, m_left, m_top) = match clip {
+    let (mask_data, m_left, m_top, mw) = match clip {
         crate::paint::Clip::Mask {
             mask,
             left: mx,
             top: my,
             ..
-        } => (Some(&**mask), *mx, *my),
-        _ => (None, 0, 0),
+        } => (Some(mask.data()), *mx, *my, mask.width() as usize),
+        _ => (None, 0, 0, 0),
     };
-    let mw = mask.map_or(0, |m| m.width() as usize);
     let canvas_w = pm.width() as usize;
     let out = pm.data_mut();
-    let stride = lw as usize * 4;
-    for py in y0..y1 {
-        let j = (py - top) as usize;
-        let rt = rows[j];
-        let row0 = rt.a as usize * stride;
-        let row1 = rt.b as usize * stride;
-        let wy = rt.w;
-        let iwy = 256 - wy;
-        let mut di = (py as usize * canvas_w + x0 as usize) * 4;
-        for (si, px_x) in (j * w as usize + (x0 - left) as usize..).zip(x0..x1) {
-            let cov_val = match cov {
-                Some(c) => {
-                    let v = c[si];
-                    if v == 0 {
-                        di += 4;
-                        continue;
+    let span_w = (x1 - x0) as usize;
+    let span_h = (y1 - y0) as usize;
+    let canvas_stride = canvas_w * 4;
+    let dst_slice = &mut out[y0 as usize * canvas_stride..y1 as usize * canvas_stride];
+    let (min_col, max_col) = cols
+        .iter()
+        .fold((lwu.saturating_sub(1), 0usize), |(lo, hi), ct| {
+            (
+                lo.min(ct.a as usize).min(ct.b as usize),
+                hi.max(ct.a as usize).max(ct.b as usize),
+            )
+        });
+    let ctx = DrawCtx {
+        src_px,
+        lwu,
+        min_col,
+        max_col,
+        opaque_src,
+        cols: &cols,
+        rows: &rows,
+        cov,
+        sprite_w: w as usize,
+        cov_x_off: (x0 - left) as usize,
+        cov_y_off: (y0 - top) as usize,
+        mask: mask_data,
+        mask_w: mw,
+        mask_x_off: (x0 - m_left) as usize,
+        mask_y_off: (y0 - m_top) as usize,
+        canvas_w,
+        x0: x0 as usize,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = crate::render::native_threads(span_w * span_h, 32_768)
+            .min(span_h / 8)
+            .max(1);
+        if threads > 1 {
+            crate::render::parallel_rows_mut(
+                dst_slice,
+                canvas_stride,
+                threads,
+                |row_start, row_count, band| ctx.draw_band(band, row_start, row_count),
+            );
+            return;
+        }
+    }
+    let _ = span_w;
+    ctx.draw_band(dst_slice, 0, span_h);
+}
+
+#[derive(Clone, Copy)]
+struct DrawCtx<'a> {
+    src_px: &'a [[u8; 4]],
+    lwu: usize,
+    min_col: usize,
+    max_col: usize,
+    opaque_src: bool,
+    cols: &'a [Tap],
+    rows: &'a [Tap],
+    cov: Option<&'a [u8]>,
+    sprite_w: usize,
+    cov_x_off: usize,
+    cov_y_off: usize,
+    mask: Option<&'a [u8]>,
+    mask_w: usize,
+    mask_x_off: usize,
+    mask_y_off: usize,
+    canvas_w: usize,
+    x0: usize,
+}
+
+#[inline(always)]
+fn sample_h(r0: &[[u8; 4]], ct: Tap) -> [u8; 4] {
+    let a = r0[ct.a as usize];
+    let b = r0[ct.b as usize];
+    let wx = ct.w;
+    let iwx = 256 - wx;
+    [
+        ((a[0] as u32 * iwx + b[0] as u32 * wx + 128) >> 8) as u8,
+        ((a[1] as u32 * iwx + b[1] as u32 * wx + 128) >> 8) as u8,
+        ((a[2] as u32 * iwx + b[2] as u32 * wx + 128) >> 8) as u8,
+        ((a[3] as u32 * iwx + b[3] as u32 * wx + 128) >> 8) as u8,
+    ]
+}
+
+#[inline(always)]
+fn sample_hv(r0: &[[u8; 4]], r1: &[[u8; 4]], ct: Tap, wy: u32, iwy: u32) -> [u8; 4] {
+    let a = r0[ct.a as usize];
+    let b = r0[ct.b as usize];
+    let c = r1[ct.a as usize];
+    let d = r1[ct.b as usize];
+    let wx = ct.w;
+    let iwx = 256 - wx;
+    let t0 = a[0] as u32 * iwx + b[0] as u32 * wx;
+    let b0 = c[0] as u32 * iwx + d[0] as u32 * wx;
+    let t1 = a[1] as u32 * iwx + b[1] as u32 * wx;
+    let b1 = c[1] as u32 * iwx + d[1] as u32 * wx;
+    let t2 = a[2] as u32 * iwx + b[2] as u32 * wx;
+    let b2 = c[2] as u32 * iwx + d[2] as u32 * wx;
+    let t3 = a[3] as u32 * iwx + b[3] as u32 * wx;
+    let b3 = c[3] as u32 * iwx + d[3] as u32 * wx;
+    [
+        ((t0 * iwy + b0 * wy + 32768) >> 16) as u8,
+        ((t1 * iwy + b1 * wy + 32768) >> 16) as u8,
+        ((t2 * iwy + b2 * wy + 32768) >> 16) as u8,
+        ((t3 * iwy + b3 * wy + 32768) >> 16) as u8,
+    ]
+}
+
+#[inline(always)]
+fn sample_h_opaque(r0: &[[u8; 4]], ct: Tap) -> [u8; 4] {
+    let a = r0[ct.a as usize];
+    let b = r0[ct.b as usize];
+    let wx = ct.w;
+    let iwx = 256 - wx;
+    [
+        ((a[0] as u32 * iwx + b[0] as u32 * wx + 128) >> 8) as u8,
+        ((a[1] as u32 * iwx + b[1] as u32 * wx + 128) >> 8) as u8,
+        ((a[2] as u32 * iwx + b[2] as u32 * wx + 128) >> 8) as u8,
+        255,
+    ]
+}
+
+#[inline(always)]
+fn sample_vrow_opaque(vrow: &[[u16; 3]], base: usize, ct: Tap) -> [u8; 4] {
+    let a = vrow[ct.a as usize - base];
+    let b = vrow[ct.b as usize - base];
+    let wx = ct.w;
+    let iwx = 256 - wx;
+    [
+        ((a[0] as u32 * iwx + b[0] as u32 * wx + 32768) >> 16) as u8,
+        ((a[1] as u32 * iwx + b[1] as u32 * wx + 32768) >> 16) as u8,
+        ((a[2] as u32 * iwx + b[2] as u32 * wx + 32768) >> 16) as u8,
+        255,
+    ]
+}
+
+#[inline]
+fn blit_opaque_span(
+    dst: &mut [[u8; 4]],
+    r0: &[[u8; 4]],
+    vrow: &[[u16; 3]],
+    vbase: usize,
+    use_vrow: bool,
+    cols: &[Tap],
+) {
+    if !use_vrow {
+        for (out, &ct) in dst.iter_mut().zip(cols) {
+            *out = sample_h_opaque(r0, ct);
+        }
+    } else {
+        for (out, &ct) in dst.iter_mut().zip(cols) {
+            *out = sample_vrow_opaque(vrow, vbase, ct);
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_opaque_cov(dst: &mut [u8; 4], px: [u8; 4], cov: u32) {
+    let inv = 255 - cov;
+    dst[0] = ((px[0] as u32 * cov + 127) / 255 + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[1] = ((px[1] as u32 * cov + 127) / 255 + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[2] = ((px[2] as u32 * cov + 127) / 255 + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[3] = (cov + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+}
+
+/// Exact two-step coverage then clip-mask blend matching the general fallback
+/// when both `cov` and `mask` are strictly between 1 and 254.
+#[inline(always)]
+fn blend_opaque_cov_mask(dst: &mut [u8; 4], px: [u8; 4], cov: u32, scale: u32) {
+    let r = (px[0] as u32 * cov + 127) / 255;
+    let g = (px[1] as u32 * cov + 127) / 255;
+    let b = (px[2] as u32 * cov + 127) / 255;
+    let sa = (cov * scale + 127) / 255;
+    if sa > 0 {
+        let inv = 255 - sa;
+        let sr = (r * scale + 127) / 255;
+        let sg = (g * scale + 127) / 255;
+        let sb = (b * scale + 127) / 255;
+        dst[0] = (sr + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
+        dst[1] = (sg + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
+        dst[2] = (sb + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
+        dst[3] = (sa + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+    }
+}
+
+#[inline]
+fn blit_opaque_masked_single(
+    dst: &mut [[u8; 4]],
+    mask: &[u8],
+    r0: &[[u8; 4]],
+    vrow: &[[u16; 3]],
+    vbase: usize,
+    use_vrow: bool,
+    cols: &[Tap],
+) {
+    let span_w = cols.len();
+    let mut i = 0;
+    while i < span_w {
+        let v = mask[i];
+        if v == 0 {
+            i += 1;
+            while i + 8 <= span_w && mask[i..i + 8] == [0; 8] {
+                i += 8;
+            }
+            while i < span_w && mask[i] == 0 {
+                i += 1;
+            }
+            continue;
+        }
+        if v == 255 {
+            let start = i;
+            i += 1;
+            while i + 8 <= span_w && mask[i..i + 8] == [255; 8] {
+                i += 8;
+            }
+            while i < span_w && mask[i] == 255 {
+                i += 1;
+            }
+            blit_opaque_span(
+                &mut dst[start..i],
+                r0,
+                vrow,
+                vbase,
+                use_vrow,
+                &cols[start..i],
+            );
+            continue;
+        }
+        let px = if !use_vrow {
+            sample_h_opaque(r0, cols[i])
+        } else {
+            sample_vrow_opaque(vrow, vbase, cols[i])
+        };
+        blend_opaque_cov(&mut dst[i], px, v as u32);
+        i += 1;
+    }
+}
+
+impl DrawCtx<'_> {
+    fn draw_band(&self, band: &mut [u8], row_start: usize, row_count: usize) {
+        let canvas_stride = self.canvas_w * 4;
+        let span_w = self.cols.len();
+        let x0_bytes = self.x0 * 4;
+        let x1_bytes = x0_bytes + span_w * 4;
+        let lwu = self.lwu;
+        let vbase = self.min_col;
+        let vlen = self.max_col - self.min_col + 1;
+        // Separable vertical pre-blend: `(a*iwy + c*wy)*iwx + (b*iwy + d*wy)*wx`
+        // is algebraically identical to `(a*iwx + b*wx)*iwy + (c*iwx + d*wx)*wy`
+        // with zero overflow (255 * 256 = 65280 <= u16::MAX), turning 4 scattered
+        // loads and 18 multiplies per pixel into 1 contiguous auto-vectorized pass
+        // plus 2 loads and 6 multiplies per pixel.
+        let mut vrow: Vec<[u16; 3]> = if self.opaque_src {
+            vec![[0u16; 3]; vlen]
+        } else {
+            Vec::new()
+        };
+        let mut last_vkey: Option<(u32, u32, u32)> = None;
+        for local in 0..row_count {
+            let ri = row_start + local;
+            let rt = self.rows[ri];
+            let r0_start = rt.a as usize * lwu;
+            let r1_start = rt.b as usize * lwu;
+            let r0 = &self.src_px[r0_start..r0_start + lwu];
+            let r1 = &self.src_px[r1_start..r1_start + lwu];
+            let wy = rt.w;
+            let use_vrow = self.opaque_src && wy != 0;
+            if use_vrow {
+                let key = (rt.a, rt.b, wy);
+                if last_vkey != Some(key) {
+                    let iwy = 256 - wy;
+                    let s0 = &r0[vbase..vbase + vlen];
+                    let s1 = &r1[vbase..vbase + vlen];
+                    for ((out, a), c) in vrow.iter_mut().zip(s0).zip(s1) {
+                        out[0] = (a[0] as u32 * iwy + c[0] as u32 * wy) as u16;
+                        out[1] = (a[1] as u32 * iwy + c[1] as u32 * wy) as u16;
+                        out[2] = (a[2] as u32 * iwy + c[2] as u32 * wy) as u16;
                     }
-                    v as u32
-                }
-                None => 255,
-            };
-            let ct = cols[(px_x - left) as usize];
-            let ax = ct.a as usize * 4;
-            let bx = ct.b as usize * 4;
-            let wx = ct.w;
-            let iwx = 256 - wx;
-            let (p0, p1) = (row0 + ax, row0 + bx);
-            let (p2, p3) = (row1 + ax, row1 + bx);
-            let mut px = [0u8; 4];
-            if wx == 0 && wy == 0 {
-                px.copy_from_slice(&texels[p0..p0 + 4]);
-            } else if wy == 0 {
-                for k in 0..4 {
-                    px[k] = ((texels[p0 + k] as u32 * iwx + texels[p1 + k] as u32 * wx + 128) >> 8)
-                        as u8;
-                }
-            } else if wx == 0 {
-                for k in 0..4 {
-                    px[k] = ((texels[p0 + k] as u32 * iwy + texels[p2 + k] as u32 * wy + 128) >> 8)
-                        as u8;
-                }
-            } else {
-                for k in 0..4 {
-                    let top_v = texels[p0 + k] as u32 * iwx + texels[p1 + k] as u32 * wx;
-                    let bot_v = texels[p2 + k] as u32 * iwx + texels[p3 + k] as u32 * wx;
-                    px[k] = ((top_v * iwy + bot_v * wy + 32768) >> 16) as u8;
+                    last_vkey = Some(key);
                 }
             }
-            if cov_val != 255 {
-                for v in px.iter_mut() {
-                    *v = ((*v as u32 * cov_val + 127) / 255) as u8;
+            let dst = band[local * canvas_stride + x0_bytes..local * canvas_stride + x1_bytes]
+                .as_chunks_mut::<4>()
+                .0;
+            let cov_row = self.cov.map(|c| {
+                let s = (self.cov_y_off + ri) * self.sprite_w + self.cov_x_off;
+                &c[s..s + span_w]
+            });
+            let mask_row = self.mask.map(|m| {
+                let s = (self.mask_y_off + ri) * self.mask_w + self.mask_x_off;
+                &m[s..s + span_w]
+            });
+            match (self.opaque_src, cov_row, mask_row) {
+                (true, None, None) => {
+                    blit_opaque_span(dst, r0, &vrow, vbase, use_vrow, self.cols);
+                }
+                (true, Some(m), None) | (true, None, Some(m)) => {
+                    blit_opaque_masked_single(dst, m, r0, &vrow, vbase, use_vrow, self.cols);
+                }
+                (true, Some(cov_r), Some(mask_r)) => {
+                    let mut i = 0;
+                    while i < span_w {
+                        let c = cov_r[i];
+                        let m = mask_r[i];
+                        if c == 0 || m == 0 {
+                            i += 1;
+                            while i < span_w && (cov_r[i] == 0 || mask_r[i] == 0) {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if c == 255 && m == 255 {
+                            let start = i;
+                            i += 1;
+                            while i + 8 <= span_w
+                                && cov_r[i..i + 8] == [255; 8]
+                                && mask_r[i..i + 8] == [255; 8]
+                            {
+                                i += 8;
+                            }
+                            while i < span_w && cov_r[i] == 255 && mask_r[i] == 255 {
+                                i += 1;
+                            }
+                            blit_opaque_span(
+                                &mut dst[start..i],
+                                r0,
+                                &vrow,
+                                vbase,
+                                use_vrow,
+                                &self.cols[start..i],
+                            );
+                            continue;
+                        }
+                        let px = if !use_vrow {
+                            sample_h_opaque(r0, self.cols[i])
+                        } else {
+                            sample_vrow_opaque(&vrow, vbase, self.cols[i])
+                        };
+                        if c == 255 {
+                            blend_opaque_cov(&mut dst[i], px, m as u32);
+                        } else if m == 255 {
+                            blend_opaque_cov(&mut dst[i], px, c as u32);
+                        } else {
+                            blend_opaque_cov_mask(&mut dst[i], px, c as u32, m as u32);
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let iwy = 256 - wy;
+                    for i in 0..span_w {
+                        let cov_val = match cov_row {
+                            Some(c) => {
+                                let v = c[i];
+                                if v == 0 {
+                                    continue;
+                                }
+                                v as u32
+                            }
+                            None => 255,
+                        };
+                        let scale = match mask_row {
+                            Some(m) => {
+                                let v = m[i];
+                                if v == 0 {
+                                    continue;
+                                }
+                                v as u32
+                            }
+                            None => 255,
+                        };
+                        let mut px = if wy == 0 {
+                            sample_h(r0, self.cols[i])
+                        } else {
+                            sample_hv(r0, r1, self.cols[i], wy, iwy)
+                        };
+                        if cov_val != 255 {
+                            for v in px.iter_mut() {
+                                *v = ((*v as u32 * cov_val + 127) / 255) as u8;
+                            }
+                        }
+                        let out_px = &mut dst[i];
+                        if scale == 255 {
+                            let sa = px[3] as u32;
+                            if sa == 255 {
+                                *out_px = px;
+                            } else if sa > 0 {
+                                let inv = 255 - sa;
+                                for k in 0..3 {
+                                    out_px[k] =
+                                        (px[k] as u32 + (out_px[k] as u32 * inv + 127) / 255)
+                                            .min(255) as u8;
+                                }
+                                out_px[3] =
+                                    (sa + (out_px[3] as u32 * inv + 127) / 255).min(255) as u8;
+                            }
+                        } else {
+                            let sa = (px[3] as u32 * scale + 127) / 255;
+                            if sa == 255 {
+                                *out_px = px;
+                            } else if sa > 0 {
+                                let inv = 255 - sa;
+                                for k in 0..3 {
+                                    let s = (px[k] as u32 * scale + 127) / 255;
+                                    out_px[k] =
+                                        (s + (out_px[k] as u32 * inv + 127) / 255).min(255) as u8;
+                                }
+                                out_px[3] =
+                                    (sa + (out_px[3] as u32 * inv + 127) / 255).min(255) as u8;
+                            }
+                        }
+                    }
                 }
             }
-            // The clip scales color and alpha together, exactly as the sprite
-            // blit did, so a clipped draw is the same bytes as before.
-            let mut scale = 255u32;
-            if let Some(m) = mask {
-                scale = m.data()[(py - m_top) as usize * mw + (px_x - m_left) as usize] as u32;
-            }
-            let sa = (px[3] as u32 * scale + 127) / 255;
-            if sa == 255 {
-                out[di..di + 4].copy_from_slice(&px);
-            } else if sa > 0 {
-                let inv = 255 - sa;
-                for k in 0..3 {
-                    let s = (px[k] as u32 * scale + 127) / 255;
-                    let d = out[di + k] as u32;
-                    out[di + k] = (s + (d * inv + 127) / 255).min(255) as u8;
-                }
-                out[di + 3] = (sa + (out[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
-            }
-            di += 4;
         }
     }
 }
@@ -486,8 +856,16 @@ fn fetch<'a>(
 }
 
 /// Coverage of the shape over the sprite's pixel grid, when the shape has
-/// corners. `None` means every pixel is fully covered.
-fn coverage_mask(shape: &Shape, dpr: f32, w: i32, h: i32, left: i32, top: i32) -> Option<Vec<u8>> {
+/// corners. `None` means every pixel is fully covered. Cached by exact shape
+/// geometry so repeated avatars, carousels, batches, and sheets reuse the mask.
+fn coverage_mask(
+    shape: &Shape,
+    dpr: f32,
+    w: i32,
+    h: i32,
+    left: i32,
+    top: i32,
+) -> Option<std::sync::Arc<Vec<u8>>> {
     let rounded = shape.radii.tl > 0.0
         || shape.radii.tr > 0.0
         || shape.radii.br > 0.0
@@ -496,15 +874,96 @@ fn coverage_mask(shape: &Shape, dpr: f32, w: i32, h: i32, left: i32, top: i32) -
     if !rounded {
         return None;
     }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Key {
+        w: i32,
+        h: i32,
+        left: i32,
+        top: i32,
+        x: u32,
+        y: u32,
+        rw: u32,
+        rh: u32,
+        tl: u32,
+        tr: u32,
+        br: u32,
+        bl: u32,
+        corner: u8,
+        dpr: u32,
+    }
+    let key = Key {
+        w,
+        h,
+        left,
+        top,
+        x: shape.rect.x.to_bits(),
+        y: shape.rect.y.to_bits(),
+        rw: shape.rect.w.to_bits(),
+        rh: shape.rect.h.to_bits(),
+        tl: shape.radii.tl.to_bits(),
+        tr: shape.radii.tr.to_bits(),
+        br: shape.radii.br.to_bits(),
+        bl: shape.radii.bl.to_bits(),
+        corner: match shape.corner {
+            crate::display::CornerShape::Round => 0,
+            crate::display::CornerShape::Squircle => 1,
+        },
+        dpr: dpr.to_bits(),
+    };
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex, OnceLock};
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_ENTRIES: usize = 64;
+    struct Cache {
+        map: HashMap<Key, Arc<Vec<u8>>>,
+        order: VecDeque<Key>,
+        bytes: usize,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        })
+    });
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map
+        .get(&key)
+    {
+        return Some(Arc::clone(hit));
+    }
     let path = shapes::path(shape, dpr)?;
-    crate::paint::coverage::mask_small(
+    let built = Arc::new(crate::paint::coverage::mask_small(
         &path,
         w as u32,
         h as u32,
         FillRule::Winding,
         left as f32,
         top as f32,
-    )
+    )?);
+    let size = built.len();
+    if size <= MAX_BYTES / 2 {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.map.get(&key) {
+            return Some(Arc::clone(hit));
+        }
+        while (guard.bytes + size > MAX_BYTES || guard.map.len() >= MAX_ENTRIES)
+            && !guard.order.is_empty()
+        {
+            if let Some(old_k) = guard.order.pop_front() {
+                if let Some(old_v) = guard.map.remove(&old_k) {
+                    guard.bytes = guard.bytes.saturating_sub(old_v.len());
+                }
+            }
+        }
+        guard.map.insert(key, Arc::clone(&built));
+        guard.order.push_back(key);
+        guard.bytes += size;
+    }
+    Some(built)
 }
 
 /// Premultiplied texels for one draw, at the mip level nearest the requested
@@ -520,6 +979,7 @@ struct Sampling<'a> {
     w: u32,
     h: u32,
     level: u32,
+    opaque: bool,
 }
 
 /// Where one level's texels live: borrowed from the source, built for this draw
@@ -566,6 +1026,7 @@ impl<'a> Sampling<'a> {
                 w,
                 h,
                 level: 0,
+                opaque,
             };
         }
         // Level 1 comes straight from the source (with premultiplication
@@ -592,6 +1053,7 @@ impl<'a> Sampling<'a> {
             w: cw,
             h: ch,
             level,
+            opaque,
         }
     }
 
@@ -601,8 +1063,9 @@ impl<'a> Sampling<'a> {
     fn prepared(img: &'a PreparedImage, scale: f32) -> Sampling<'a> {
         let level = level_for(scale);
         let decoded = img.decoded();
+        let opaque = img.is_opaque();
         if level == 0 {
-            let texels = if img.is_opaque() {
+            let texels = if opaque {
                 Texels::Borrowed(&decoded.rgba)
             } else {
                 Texels::Borrowed(img.premultiplied())
@@ -612,6 +1075,7 @@ impl<'a> Sampling<'a> {
                 w: decoded.width.max(1),
                 h: decoded.height.max(1),
                 level: 0,
+                opaque,
             };
         }
         let (w, h, data) = mip(img, level);
@@ -620,6 +1084,7 @@ impl<'a> Sampling<'a> {
             w,
             h,
             level,
+            opaque,
         }
     }
 
@@ -633,45 +1098,52 @@ impl<'a> Sampling<'a> {
 /// it can build (a 1-texel level stops the chain).
 fn mip(img: &PreparedImage, level: u32) -> (u32, u32, std::sync::Arc<Vec<u8>>) {
     let decoded = img.decoded();
-    let mut cache = img.mips.lock().unwrap_or_else(|e| e.into_inner());
-    // The deepest level already built, which is level 0 (the source) if none is.
-    let mut base = 0u32;
-    let mut cw = decoded.width.max(1);
-    let mut ch = decoded.height.max(1);
-    let mut cur: Option<std::sync::Arc<Vec<u8>>> = None;
-    for &(l, w, h, ref data) in cache.iter() {
-        if (base..=level).contains(&l) {
-            base = l;
-            cw = w;
-            ch = h;
-            cur = Some(data.clone());
+    let (mut base, mut cw, mut ch, mut cur) = {
+        let cache = img.mips.lock().unwrap_or_else(|e| e.into_inner());
+        let mut base = 0u32;
+        let mut cw = decoded.width.max(1);
+        let mut ch = decoded.height.max(1);
+        let mut cur: Option<std::sync::Arc<Vec<u8>>> = None;
+        for &(l, w, h, ref data) in cache.iter() {
+            if (base..=level).contains(&l) {
+                base = l;
+                cw = w;
+                ch = h;
+                cur = Some(data.clone());
+            }
         }
-    }
+        (base, cw, ch, cur)
+    };
     if base == level {
         if let Some(data) = cur {
             return (cw, ch, data);
         }
     }
     let opaque = img.is_opaque();
-    let mut level_now = base;
-    while level_now < level {
+    let mut newly_built: Vec<(u32, u32, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
+    while base < level {
         let (dw, dh) = ((cw / 2).max(1), (ch / 2).max(1));
-        if dw == cw && dh == ch && level_now > 0 {
-            // Already 1 texel; further levels would be identical.
+        if dw == cw && dh == ch && base > 0 {
             break;
         }
         let src: &[u8] = match &cur {
             Some(a) => a.as_slice(),
             None => &decoded.rgba,
         };
-        // Only level 0 → 1 converts straight alpha into premultiplied;
-        // further halvings average already-premultiplied texels.
-        let next = std::sync::Arc::new(box_down(src, cw, ch, dw, dh, !opaque && level_now == 0));
-        level_now += 1;
+        let next = std::sync::Arc::new(box_down(src, cw, ch, dw, dh, !opaque && base == 0));
+        base += 1;
         cw = dw;
         ch = dh;
-        cache.push((level_now, cw, ch, next.clone()));
+        newly_built.push((base, cw, ch, next.clone()));
         cur = Some(next);
+    }
+    if !newly_built.is_empty() {
+        let mut cache = img.mips.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in newly_built {
+            if !cache.iter().any(|&(l, _, _, _)| l == entry.0) {
+                cache.push(entry);
+            }
+        }
     }
     match cur {
         Some(data) => (cw, ch, data),
@@ -692,14 +1164,22 @@ fn mip(img: &PreparedImage, level: u32) -> (u32, u32, std::sync::Arc<Vec<u8>>) {
 /// True when every pixel is fully opaque, which lets the sampler skip
 /// premultiplication entirely.
 pub(super) fn is_opaque(rgba: &[u8]) -> bool {
-    // Eight bytes at a time: alpha sits at offsets 3 and 7, so this reads the
-    // buffer contiguously instead of striding through it.
-    let chunks = rgba.as_chunks::<8>().0;
-    if !chunks.iter().all(|c| c[3] == 255 && c[7] == 255) {
-        return false;
+    // 32 bytes (8 pixels) at a time with branchless AND per 256-byte block:
+    // opaque images stream at memory bandwidth while translucent ones still exit
+    // on the first block containing a non-255 alpha.
+    let (blocks, rest) = rgba.as_chunks::<256>();
+    for block in blocks {
+        let mut acc = 0xFFu8;
+        for c in block.as_chunks::<32>().0 {
+            acc &= c[3] & c[7] & c[11] & c[15] & c[19] & c[23] & c[27] & c[31];
+        }
+        if acc != 255 {
+            return false;
+        }
     }
-    let tail = (chunks.len() * 8 + 3)..rgba.len();
-    tail.step_by(4).all(|i| rgba[i] == 255)
+    let (chunks, tail) = rest.as_chunks::<4>();
+    let _ = tail;
+    chunks.iter().all(|c| c[3] == 255)
 }
 
 pub(super) fn premultiply(rgba: &[u8]) -> Vec<u8> {
@@ -721,9 +1201,160 @@ pub(super) fn premultiply(rgba: &[u8]) -> Vec<u8> {
 /// With `premultiply`, the source is straight alpha and each source sample is
 /// weighted by its alpha (the average of premultiplied values), which is the
 /// correct way to average colours across a transparent edge.
+fn box_down_band(
+    src: &[u8],
+    sw: usize,
+    dw: usize,
+    xs: &[(u32, u32)],
+    ys: &[(u32, u32)],
+    premultiply: bool,
+    out: &mut [u8],
+) {
+    let exact_x2 = !premultiply && sw == dw * 2;
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
+    for (local_y, &(y0, y1)) in ys.iter().enumerate() {
+        let dst_row = &mut out[local_y * dst_stride..(local_y + 1) * dst_stride];
+        if exact_x2 && y1 - y0 == 2 {
+            let r0 = &src[y0 as usize * src_stride..(y0 as usize + 1) * src_stride];
+            let r1 = &src[(y0 as usize + 1) * src_stride..(y0 as usize + 2) * src_stride];
+            let d_px = dst_row.as_chunks_mut::<4>().0;
+            let p0 = r0.as_chunks::<8>().0;
+            let p1 = r1.as_chunks::<8>().0;
+            for ((dst, a), b) in d_px.iter_mut().zip(p0).zip(p1) {
+                dst[0] = ((a[0] as u32 + a[4] as u32 + b[0] as u32 + b[4] as u32 + 2) >> 2) as u8;
+                dst[1] = ((a[1] as u32 + a[5] as u32 + b[1] as u32 + b[5] as u32 + 2) >> 2) as u8;
+                dst[2] = ((a[2] as u32 + a[6] as u32 + b[2] as u32 + b[6] as u32 + 2) >> 2) as u8;
+                dst[3] = ((a[3] as u32 + a[7] as u32 + b[3] as u32 + b[7] as u32 + 2) >> 2) as u8;
+            }
+            continue;
+        }
+        if exact_x2 && y1 - y0 == 3 {
+            let r0 = &src[y0 as usize * src_stride..(y0 as usize + 1) * src_stride];
+            let r1 = &src[(y0 as usize + 1) * src_stride..(y0 as usize + 2) * src_stride];
+            let r2 = &src[(y0 as usize + 2) * src_stride..(y0 as usize + 3) * src_stride];
+            let d_px = dst_row.as_chunks_mut::<4>().0;
+            let p0 = r0.as_chunks::<8>().0;
+            let p1 = r1.as_chunks::<8>().0;
+            let p2 = r2.as_chunks::<8>().0;
+            for (((dst, a), b), c) in d_px.iter_mut().zip(p0).zip(p1).zip(p2) {
+                dst[0] = ((a[0] as u32
+                    + a[4] as u32
+                    + b[0] as u32
+                    + b[4] as u32
+                    + c[0] as u32
+                    + c[4] as u32
+                    + 3)
+                    / 6) as u8;
+                dst[1] = ((a[1] as u32
+                    + a[5] as u32
+                    + b[1] as u32
+                    + b[5] as u32
+                    + c[1] as u32
+                    + c[5] as u32
+                    + 3)
+                    / 6) as u8;
+                dst[2] = ((a[2] as u32
+                    + a[6] as u32
+                    + b[2] as u32
+                    + b[6] as u32
+                    + c[2] as u32
+                    + c[6] as u32
+                    + 3)
+                    / 6) as u8;
+                dst[3] = ((a[3] as u32
+                    + a[7] as u32
+                    + b[3] as u32
+                    + b[7] as u32
+                    + c[3] as u32
+                    + c[7] as u32
+                    + 3)
+                    / 6) as u8;
+            }
+            continue;
+        }
+        for (dx, &(x0, x1)) in xs.iter().enumerate() {
+            let mut acc = [0u32; 4];
+            if premultiply {
+                for y in y0..y1 {
+                    let mut o = (y as usize * sw + x0 as usize) * 4;
+                    for _ in x0..x1 {
+                        let a = src[o + 3] as u32;
+                        acc[0] += src[o] as u32 * a;
+                        acc[1] += src[o + 1] as u32 * a;
+                        acc[2] += src[o + 2] as u32 * a;
+                        acc[3] += a;
+                        o += 4;
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    let mut o = (y as usize * sw + x0 as usize) * 4;
+                    for _ in x0..x1 {
+                        acc[0] += src[o] as u32;
+                        acc[1] += src[o + 1] as u32;
+                        acc[2] += src[o + 2] as u32;
+                        acc[3] += src[o + 3] as u32;
+                        o += 4;
+                    }
+                }
+            }
+            let n = (x1 - x0) * (y1 - y0);
+            let d = dx * 4;
+            if premultiply {
+                let total = (n * 255).max(1);
+                for k in 0..3 {
+                    dst_row[d + k] = ((acc[k] + total / 2) / total) as u8;
+                }
+                dst_row[d + 3] = ((acc[3] + n / 2) / n) as u8;
+            } else {
+                match n {
+                    1 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = acc[k] as u8;
+                        }
+                    }
+                    2 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + 1) >> 1) as u8;
+                        }
+                    }
+                    3 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + 1) / 3) as u8;
+                        }
+                    }
+                    4 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + 2) >> 2) as u8;
+                        }
+                    }
+                    6 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + 3) / 6) as u8;
+                        }
+                    }
+                    9 => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + 4) / 9) as u8;
+                        }
+                    }
+                    _ => {
+                        for k in 0..4 {
+                            dst_row[d + k] = ((acc[k] + n / 2) / n) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn box_down(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, premultiply: bool) -> Vec<u8> {
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    // Source spans per output column and row: contiguous, never empty.
+    let dwu = dw as usize;
+    let dhu = dh as usize;
+    let swu = sw as usize;
+    let mut out = vec![0u8; dwu * dhu * 4];
     let span = |i: u32, src_len: u32, dst_len: u32| -> (u32, u32) {
         let a = (i as u64 * src_len as u64 / dst_len as u64) as u32;
         let b = (((i + 1) as u64 * src_len as u64).div_ceil(dst_len as u64)) as u32;
@@ -731,79 +1362,22 @@ fn box_down(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, premultiply: bool) -
     };
     let xs: Vec<(u32, u32)> = (0..dw).map(|i| span(i, sw, dw)).collect();
     let ys: Vec<(u32, u32)> = (0..dh).map(|i| span(i, sh, dh)).collect();
-    for (dy, &(y0, y1)) in ys.iter().enumerate() {
-        for (dx, &(x0, x1)) in xs.iter().enumerate() {
-            let mut acc = [0u32; 4];
-            for y in y0..y1 {
-                let mut o = (y as usize * sw as usize + x0 as usize) * 4;
-                for _ in x0..x1 {
-                    if premultiply {
-                        let a = src[o + 3] as u32;
-                        for k in 0..3 {
-                            acc[k] += src[o + k] as u32 * a;
-                        }
-                        acc[3] += a;
-                    } else {
-                        for k in 0..4 {
-                            acc[k] += src[o + k] as u32;
-                        }
-                    }
-                    o += 4;
-                }
-            }
-            let n = (x1 - x0) * (y1 - y0);
-            let d = (dy * dw as usize + dx) * 4;
-            if premultiply {
-                let total = (n * 255).max(1);
-                for k in 0..3 {
-                    out[d + k] = ((acc[k] + total / 2) / total) as u8;
-                }
-                out[d + 3] = ((acc[3] + n / 2) / n) as u8;
-            } else {
-                // Halving makes `n` 4 for almost every texel (1, 2, 3, 6 or 9
-                // at the odd edges), and a constant divisor compiles to a shift
-                // or a reciprocal multiply instead of `udiv`. The values are the
-                // `(acc + n / 2) / n` ones exactly.
-                match n {
-                    1 => {
-                        for k in 0..4 {
-                            out[d + k] = acc[k] as u8;
-                        }
-                    }
-                    2 => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + 1) >> 1) as u8;
-                        }
-                    }
-                    3 => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + 1) / 3) as u8;
-                        }
-                    }
-                    4 => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + 2) >> 2) as u8;
-                        }
-                    }
-                    6 => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + 3) / 6) as u8;
-                        }
-                    }
-                    9 => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + 4) / 9) as u8;
-                        }
-                    }
-                    _ => {
-                        for k in 0..4 {
-                            out[d + k] = ((acc[k] + n / 2) / n) as u8;
-                        }
-                    }
-                }
-            }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = crate::render::native_threads(dwu * dhu, 32_768)
+            .min(dhu / 8)
+            .max(1);
+        if threads > 1 {
+            let xs = &xs;
+            let ys = &ys;
+            crate::render::parallel_rows_mut(&mut out, dwu * 4, threads, |y0, count, band| {
+                box_down_band(src, swu, dwu, xs, &ys[y0..y0 + count], premultiply, band);
+            });
+            return out;
         }
     }
+    box_down_band(src, swu, dwu, &xs, &ys, premultiply, &mut out);
     out
 }
 
@@ -872,63 +1446,132 @@ pub fn service_copy(src: &DecodedImage, side: u32) -> DecodedImage {
     let htaps = lanczos_taps(sw, dw);
     let vtaps = lanczos_taps(sh, dh);
     let stride = dw as usize * 4;
-    let resample_row = |r: usize, row: &mut Vec<f64>| {
-        row.clear();
-        for (lo, ws) in &htaps {
-            let mut acc = [0f64; 4];
-            for (k, wgt) in ws.iter().enumerate() {
-                let s = (r * sw as usize + lo + k) * 4;
-                let a = src.rgba[s + 3] as f64;
-                let k = if opaque { 1.0 } else { a / 255.0 };
-                acc[0] += src.rgba[s] as f64 * k * wgt;
-                acc[1] += src.rgba[s + 1] as f64 * k * wgt;
-                acc[2] += src.rgba[s + 2] as f64 * k * wgt;
-                acc[3] += a * wgt;
+    let swu = sw as usize;
+    let dhu = dh as usize;
+    let mut out = vec![0u8; stride * dhu];
+
+    let render_strip = |strip_vtaps: &[(usize, Vec<f64>)], strip_out: &mut [u8]| {
+        let mut window: std::collections::VecDeque<Vec<f64>> = std::collections::VecDeque::new();
+        let mut free: Vec<Vec<f64>> = Vec::new();
+        let mut win_start: usize = 0;
+        let mut acc = vec![0f64; stride];
+        for (dy, (lo, ws)) in strip_vtaps.iter().enumerate() {
+            let lo = *lo;
+            if window.is_empty() {
+                win_start = lo;
+            } else {
+                while !window.is_empty() && win_start < lo {
+                    if let Some(buf) = window.pop_front() {
+                        free.push(buf);
+                    }
+                    win_start += 1;
+                }
+                if window.is_empty() {
+                    win_start = lo;
+                }
             }
-            row.extend_from_slice(&acc);
+            let need_end = lo + ws.len();
+            while win_start + window.len() < need_end {
+                let r = win_start + window.len();
+                let mut row = free.pop().unwrap_or_else(|| Vec::with_capacity(stride));
+                row.clear();
+                let src_row = &src.rgba[r * swu * 4..(r + 1) * swu * 4];
+                if opaque {
+                    for (hlo, hws) in &htaps {
+                        let mut a0 = 0f64;
+                        let mut a1 = 0f64;
+                        let mut a2 = 0f64;
+                        let mut s = *hlo * 4;
+                        for &wgt in hws {
+                            a0 += src_row[s] as f64 * wgt;
+                            a1 += src_row[s + 1] as f64 * wgt;
+                            a2 += src_row[s + 2] as f64 * wgt;
+                            s += 4;
+                        }
+                        row.extend_from_slice(&[a0, a1, a2, 0.0]);
+                    }
+                } else {
+                    for (hlo, hws) in &htaps {
+                        let mut a0 = 0f64;
+                        let mut a1 = 0f64;
+                        let mut a2 = 0f64;
+                        let mut a3 = 0f64;
+                        let mut s = *hlo * 4;
+                        for &wgt in hws {
+                            let a = src_row[s + 3] as f64;
+                            let k = a / 255.0;
+                            a0 += src_row[s] as f64 * k * wgt;
+                            a1 += src_row[s + 1] as f64 * k * wgt;
+                            a2 += src_row[s + 2] as f64 * k * wgt;
+                            a3 += a * wgt;
+                            s += 4;
+                        }
+                        row.extend_from_slice(&[a0, a1, a2, a3]);
+                    }
+                }
+                window.push_back(row);
+            }
+            acc.fill(0.0);
+            for (k, &wgt) in ws.iter().enumerate() {
+                let row = &window[lo + k - win_start];
+                for (v, &x) in acc.iter_mut().zip(row) {
+                    *v += x * wgt;
+                }
+            }
+            let dst_row = &mut strip_out[dy * stride..(dy + 1) * stride];
+            if opaque {
+                for (dst, px) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(acc.as_chunks::<4>().0)
+                {
+                    dst[0] = px[0].round().clamp(0.0, 255.0) as u8;
+                    dst[1] = px[1].round().clamp(0.0, 255.0) as u8;
+                    dst[2] = px[2].round().clamp(0.0, 255.0) as u8;
+                    dst[3] = 255;
+                }
+            } else {
+                for (dst, px) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(acc.as_chunks::<4>().0)
+                {
+                    let a = px[3].round().clamp(0.0, 255.0);
+                    if a <= 0.0 {
+                        *dst = [0, 0, 0, 0];
+                        continue;
+                    }
+                    let k = 255.0 / px[3];
+                    dst[0] = (px[0] * k).round().clamp(0.0, 255.0) as u8;
+                    dst[1] = (px[1] * k).round().clamp(0.0, 255.0) as u8;
+                    dst[2] = (px[2] * k).round().clamp(0.0, 255.0) as u8;
+                    dst[3] = a as u8;
+                }
+            }
         }
     };
-    // The window of resampled source rows a destination row needs; windows
-    // only move down, so a row is resampled once and dropped once passed.
-    let mut window: std::collections::VecDeque<(usize, Vec<f64>)> =
-        std::collections::VecDeque::new();
-    let mut out = Vec::with_capacity(stride * dh as usize);
-    let mut acc = vec![0f64; stride];
-    for (lo, ws) in &vtaps {
-        while window.front().is_some_and(|(r, _)| *r < *lo) {
-            window.pop_front();
-        }
-        for r in *lo..*lo + ws.len() {
-            if window.back().is_none_or(|(last, _)| *last < r) {
-                let mut row = Vec::with_capacity(stride);
-                resample_row(r, &mut row);
-                window.push_back((r, row));
-            }
-        }
-        acc.iter_mut().for_each(|v| *v = 0.0);
-        for (k, wgt) in ws.iter().enumerate() {
-            let row = &window
-                .iter()
-                .find(|(r, _)| *r == lo + k)
-                .expect("row in window")
-                .1;
-            for (v, x) in acc.iter_mut().zip(row) {
-                *v += x * wgt;
-            }
-        }
-        for px in acc.as_chunks::<4>().0 {
-            let a = px[3].round().clamp(0.0, 255.0);
-            if !opaque && a <= 0.0 {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let k = if opaque { 1.0 } else { 255.0 / px[3] };
-            for c in &px[..3] {
-                out.push((c * k).round().clamp(0.0, 255.0) as u8);
-            }
-            out.push(a as u8);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = crate::render::native_threads(dw as usize * dhu, 32_768)
+            .min(dhu / 8)
+            .max(1);
+        if threads > 1 {
+            let vtaps = &vtaps;
+            let render_strip = &render_strip;
+            crate::render::parallel_rows_mut(&mut out, stride, threads, |y0, count, band| {
+                render_strip(&vtaps[y0..y0 + count], band);
+            });
+            return DecodedImage {
+                width: dw,
+                height: dh,
+                rgba: out,
+            };
         }
     }
+    render_strip(&vtaps, &mut out);
     DecodedImage {
         width: dw,
         height: dh,

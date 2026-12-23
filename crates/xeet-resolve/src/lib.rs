@@ -55,9 +55,10 @@
 //!   1200, `large` 2048 device px) chosen by slot × dpr, avatar sizes
 //!   (`_normal`/`_x96`/`_reasonably_small`), video/GIF posters as `Media::data`,
 //!   and never the original.
-//! - `docs/E2E.md` — an X post page: the payloads the server render embeds are
-//!   the source of truth (no API, no session), and `longPostBody`, `appVersion`,
-//!   `reposts = retweets + quotes`, reply-ness and `Pin` are server state.
+//! - `docs/E2E.md` — an X post is fetched from the official X API v2
+//!   (`GET https://api.x.com/2/tweets/{id}` / `GET /2/tweets?ids=…`) using a
+//!   caller-supplied bearer token (`Options::api_key`); `longPostBody`,
+//!   `reposts = retweets + quotes`, reply-ness and `pinned` come from the API.
 //!
 //! # Safety
 //!
@@ -75,7 +76,8 @@
 //!   on every hop;
 //! - 5 s per URL, 10 hops, 1 MB of HTML, 5 MB per image, content-type checked
 //!   before a body is parsed;
-//! - no cookies, no credentials, no request bodies.
+//! - no cookies and no request bodies; `Authorization: Bearer` is sent only to
+//!   `https://api.x.com` and never forwarded across redirects.
 //!
 //! # Errors
 //!
@@ -93,9 +95,10 @@ pub mod post;
 pub mod urlsafety;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -121,7 +124,7 @@ pub use urlsafety::Url;
 // is chosen from X's own `srcset` widths.
 
 /// Which post of the resolved tree a set of images belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Slot {
     /// The post's own media, laid out in the cell's grid.
     Post,
@@ -192,9 +195,18 @@ pub(crate) const NESTED_PLAN: MediaPlan = MediaPlan {
 ///
 /// `Serialize`/`Deserialize` are here for the wrappers: the wasm export takes
 /// this struct as JSON, and a recorded test can replay the options it used.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Options {
+    /// Official X API v2 bearer token (`Authorization: Bearer <api_key>`).
+    /// Required when resolving `x.com`/`twitter.com` status URLs, trailing quote
+    /// links, or `/status/<id>/video|photo/<N>` attachments. Plain text, link
+    /// cards, direct `twimg` URLs, and post JSON without status URLs need none.
+    ///
+    /// Never serialized back out and only ever sent to `https://api.x.com`
+    /// without following redirects.
+    #[serde(default, skip_serializing)]
+    pub api_key: Option<String>,
     /// Inline image bytes (`Media::data`, `Author::avatar`, card images). Off
     /// means the post still gets the *descriptions* (sizes, cards, display) but
     /// no pixels: that is the cheap path a typist needs.
@@ -234,9 +246,33 @@ pub struct Options {
     pub refresh: bool,
 }
 
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("media", &self.media)
+            .field("width", &self.width)
+            .field("dpr", &self.dpr)
+            .field("surface", &self.surface)
+            .field("max_links", &self.max_links)
+            .field("now", &self.now)
+            .field("now_ms", &self.now_ms)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("hops", &self.hops)
+            .field("html_bytes", &self.html_bytes)
+            .field("image_bytes", &self.image_bytes)
+            .field("cache_ttl_ms", &self.cache_ttl_ms)
+            .field("error_ttl_ms", &self.error_ttl_ms)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("refresh", &self.refresh)
+            .finish()
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
+            api_key: None,
             media: false,
             width: 600.0,
             dpr: 2.0,
@@ -363,9 +399,16 @@ impl Error {
     pub fn status(&self) -> u16 {
         match self {
             Error::Input(_) | Error::Invalid(_) => 400,
-            Error::Unresolved { code, .. } if *code == "not_found" => 404,
+            Error::Unresolved { code, .. } => match *code {
+                "bad_request" | "invalid_url" => 400,
+                "missing_api_key" | "unauthorized" => 401,
+                "forbidden" => 403,
+                "not_found" => 404,
+                "rate_limited" => 429,
+                "timeout" => 504,
+                _ => 502,
+            },
             Error::Blocked(_) | Error::Address(_) => 400,
-            Error::Unresolved { .. } => 502,
             Error::Transport(_) => 502,
         }
     }
@@ -433,14 +476,7 @@ where
     C: Cache,
     K: Clock,
 {
-    let ctx = Ctx {
-        opts,
-        fetch,
-        lookup,
-        cache,
-        clock,
-        robots: RefCell::new(BTreeMap::new()),
-    };
+    let ctx = Ctx::new(opts, fetch, lookup, cache, clock);
     run_link(&ctx, url).await
 }
 
@@ -460,14 +496,7 @@ where
     C: Cache,
     K: Clock,
 {
-    let ctx = Ctx {
-        opts,
-        fetch,
-        lookup,
-        cache,
-        clock,
-        robots: RefCell::new(BTreeMap::new()),
-    };
+    let ctx = Ctx::new(opts, fetch, lookup, cache, clock);
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(Error::Input("the input is empty".to_string()));
@@ -490,17 +519,61 @@ where
         source: Source::default(),
         warnings: Vec::new(),
     };
-    fill_links(&ctx, &mut resolved).await;
+    let link_urls = select_link_urls(&ctx, &resolved, None);
+    let attach_plan = if resolved.post.media.is_empty() && resolved.post.poll.is_none() {
+        attach::plan_from_text(&resolved.post.text, ctx.opts.limits.max_media)
+    } else {
+        attach::TextAttach::None
+    };
+    let has_attach = !matches!(attach_plan, attach::TextAttach::None);
     // "Post video"/"Post photo" and direct `twimg` URLs become the post's media;
-    // then a draft ending with a plain status URL is a quote (see
-    // `attach_quote_from_text`).
-    attach::attach_from_text(&ctx, &mut resolved).await;
-    // X's composer carries one attachment: a draft that just got an embedded
-    // item does not also become a quote, even if it ends with a post link.
-    if resolved.post.media.is_empty() {
-        attach_quote_from_text(&ctx, &mut resolved).await;
+    // otherwise a draft ending with a plain status URL is a quote. Run link
+    // crawls concurrently with whichever attachment path applies.
+    let trailing_quote = if !has_attach && resolved.post.quote.is_none() {
+        trailing_quote_id(&resolved.post.text)
+    } else {
+        None
+    };
+    let own_handle = resolved.post.author.handle.clone();
+    let (link_results, (attached, quoted)) = join2(
+        crawl_selected_links(&ctx, &link_urls),
+        join2(
+            async {
+                if has_attach {
+                    Some(attach::resolve_plan(&ctx, attach_plan, &own_handle).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                match trailing_quote.as_deref() {
+                    Some(id) => Some(fetch_quote_post(&ctx, id).await),
+                    None => None,
+                }
+            },
+        ),
+    )
+    .await;
+    apply_link_results(&ctx, &mut resolved, link_urls, link_results);
+    if let Some(outcome) = attached {
+        outcome.apply(&mut resolved);
+    }
+    if let Some(outcome) = quoted {
+        outcome.apply(&ctx, &mut resolved);
     }
     Ok(resolved)
+}
+
+/// Memoized image outcome inside one `resolve` call, keyed by concrete URL.
+#[derive(Clone)]
+enum MemoImage {
+    Ok {
+        data: String,
+        bytes: usize,
+        width: u32,
+        height: u32,
+    },
+    Err(String),
 }
 
 struct Ctx<'a, F, L, C, K> {
@@ -515,6 +588,15 @@ struct Ctx<'a, F, L, C, K> {
     /// `join_all`). (DNS is *not* memoized here: `Lookup` promises a fresh
     /// answer on every hop.)
     robots: RefCell<BTreeMap<String, urlsafety::Robots>>,
+    /// Waiters for in-flight `robots.txt` fetches so concurrent links to the
+    /// same origin only fetch `/robots.txt` once.
+    robots_inflight: RefCell<BTreeMap<String, Vec<Waker>>>,
+    /// Per-resolve image memoization so duplicate URLs (e.g. a self-quote's
+    /// avatar) are fetched and base64-encoded only once.
+    images_memo: RefCell<BTreeMap<String, MemoImage>>,
+    /// Waiters for in-flight image fetches so duplicate concurrent requests
+    /// coalesce onto a single network call.
+    images_inflight: RefCell<BTreeMap<String, Vec<Waker>>>,
 }
 
 impl<'a, F, L, C, K> Ctx<'a, F, L, C, K>
@@ -524,6 +606,25 @@ where
     C: Cache,
     K: Clock,
 {
+    fn new(
+        opts: Options,
+        fetch: &'a F,
+        lookup: Option<&'a L>,
+        cache: Option<&'a C>,
+        clock: Option<&'a K>,
+    ) -> Self {
+        Ctx {
+            opts,
+            fetch,
+            lookup,
+            cache,
+            clock,
+            robots: RefCell::new(BTreeMap::new()),
+            robots_inflight: RefCell::new(BTreeMap::new()),
+            images_memo: RefCell::new(BTreeMap::new()),
+            images_inflight: RefCell::new(BTreeMap::new()),
+        }
+    }
     fn now_ms(&self) -> u64 {
         match self.clock {
             Some(clock) => clock.now_ms(),
@@ -597,103 +698,409 @@ where
         source: Source::default(),
         warnings: Vec::new(),
     };
-    fill_links(ctx, &mut resolved).await;
-    attach_quote_from_text(ctx, &mut resolved).await;
+    let link_urls = select_link_urls(ctx, &resolved, None);
+    let trailing_quote = if resolved.post.quote.is_none() {
+        trailing_quote_id(&resolved.post.text)
+    } else {
+        None
+    };
+    let (link_results, quoted) = join2(crawl_selected_links(ctx, &link_urls), async {
+        match trailing_quote.as_deref() {
+            Some(id) => Some(fetch_quote_post(ctx, id).await),
+            None => None,
+        }
+    })
+    .await;
+    apply_link_results(ctx, &mut resolved, link_urls, link_results);
+    if let Some(outcome) = quoted {
+        outcome.apply(ctx, &mut resolved);
+    }
     Ok(resolved)
 }
 
-const PAGE_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 /// X's crawler identifies itself; this is what makes `t.co` redirect
 /// (docs/LINK-CARDS.md §"What X's crawler does").
 pub const CRAWLER_USER_AGENT: &str = "Twitterbot/1.0";
+const API_USER_AGENT: &str = concat!("xeet-resolve/", env!("CARGO_PKG_VERSION"));
+const API_MAX_BYTES: usize = 2 * 1024 * 1024;
+const API_BATCH_MAX: usize = 100;
 
-/// The post a page's payload carries, plus what the page said about it.
-struct PagePost {
-    tweet: serde_json::Value,
-    post: Post,
-    html: String,
-    app_version: Option<String>,
-    pinned: bool,
-}
-
-/// Fetches `https://x.com/i/status/<id>` and turns its payload into a post.
+/// Returns the trimmed X API v2 bearer token from `Options::api_key`.
 ///
-/// This is the one path an X URL takes, whether it was pasted (`resolve`) or is
-/// the trailing link of a draft (a quote, `attach_quote_from_text`).
-async fn post_from_page<F, L, C, K>(
-    ctx: &Ctx<'_, F, L, C, K>,
-    id: &str,
-    handle: Option<&str>,
-    budget: usize,
-) -> Result<PagePost, Error>
+/// Strips an accidental leading `"Bearer "` prefix and rejects header-injection
+/// characters. Plain text and external link crawls never call this.
+pub(crate) fn x_api_token<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>) -> Result<String, Error>
 where
     F: Fetch,
     L: Lookup,
     C: Cache,
     K: Clock,
 {
-    let canonical = canonical_url(id);
-    // `/i/status/<id>` answers 307 to `/<handle>/status/<id>` (and a logged-out
-    // visitor can be sent to `mobile.x.com` first). A browser follows those, and
-    // so does the crawler — through the same address guard, on every hop.
-    //
-    // When the link already names the handle, ask for that page directly: it
-    // saves the 307's round trip (~200 ms). If it does not answer 2xx (a renamed
-    // account, say), the canonical form is fetched exactly as before.
-    let fetch_page = |url: String| async move {
-        fetch_following(
-            ctx,
-            &url,
-            PAGE_USER_AGENT,
-            ctx.opts.html_bytes,
-            "text/html,application/xhtml+xml",
-        )
-        .await
-        .map(|page| (url, page))
+    let raw = ctx.opts.api_key.as_deref().unwrap_or("").trim();
+    let stripped = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        raw[7..].trim()
+    } else {
+        raw
     };
-    let direct = match handle {
-        Some(handle) => match fetch_page(format!("https://x.com/{handle}/status/{id}")).await {
-            Ok((url, page)) if (200..300).contains(&page.status) => Some((url, page)),
-            _ => None,
-        },
-        None => None,
-    };
-    let (url, page) = match direct {
-        Some(found) => found,
-        None => fetch_page(canonical).await?,
-    };
-    if !(200..300).contains(&page.status) {
+    if stripped.is_empty() {
         return Err(Error::Unresolved {
-            code: "http_status",
-            message: format!("{url} answered {}", page.status),
+            code: "missing_api_key",
+            message: "an X API bearer token is required to resolve X posts (pass apiKey / --api-key, or set X_API_KEY)".to_string(),
         });
     }
-    let html = page.text();
-    let payloads = post::extract_payloads(&html);
-    let Some(tweet) = payloads
-        .iter()
-        .find(|tweet| tweet.get("rest_id").and_then(serde_json::Value::as_str) == Some(id))
-        .cloned()
-    else {
-        return Err(Error::Unresolved {
-            code: "not_found",
-            message: format!(
-                "the page for post {id} has no payload for it (deleted, protected, or not server-rendered)"
-            ),
-        });
+    if stripped
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(Error::Input(
+            "api_key contains invalid header characters".to_string(),
+        ));
+    }
+    Ok(stripped.to_string())
+}
+
+/// Issues a single authenticated GET to `https://api.x.com/...`.
+///
+/// Never follows redirects and refuses any URL whose host is not `api.x.com`,
+/// so the `Authorization: Bearer` header can never be leaked elsewhere.
+async fn fetch_x_api<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    url: &str,
+    token: &str,
+) -> Result<Vec<u8>, Error>
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    let parsed =
+        Url::parse(url).ok_or_else(|| Error::Blocked(format!("{url} is not an http(s) URL")))?;
+    if parsed.scheme != "https" || parsed.host != "api.x.com" || parsed.port.is_some() {
+        return Err(Error::Blocked(
+            "refusing to send X API credentials outside https://api.x.com".to_string(),
+        ));
+    }
+    assert_fetchable(ctx, &parsed).await?;
+    let request = Request {
+        url: parsed.href(),
+        method: Method::Get,
+        headers: vec![
+            ("authorization".to_string(), format!("Bearer {token}")),
+            ("user-agent".to_string(), API_USER_AGENT.to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ],
+        redirect: Redirect::Manual,
+        max_bytes: API_MAX_BYTES,
+        timeout: Duration::from_millis(ctx.opts.timeout_ms),
+        allow_private: ctx.allow_private(&parsed),
     };
-    let app_version = post::app_version(&html);
-    let now = ctx.now_iso();
-    let post = post::payload_to_post_with(&tweet, now.as_deref(), app_version.as_deref(), budget);
-    let pinned = post::pinned_ids(&html).iter().any(|pinned| pinned == id);
-    Ok(PagePost {
-        tweet,
-        post,
-        html,
-        app_version,
-        pinned,
-    })
+    let mut response = None;
+    let mut last_error = None;
+    for attempt in 0..2 {
+        match ctx.fetch.fetch(request.clone()).await {
+            Ok(resp) => {
+                response = Some(resp);
+                break;
+            }
+            Err(FetchError::Timeout) => {
+                return Err(Error::Unresolved {
+                    code: "timeout",
+                    message: "the X API did not answer in time".to_string(),
+                });
+            }
+            Err(FetchError::Blocked(reason)) => return Err(Error::Blocked(reason)),
+            Err(FetchError::Transport(reason)) => {
+                last_error = Some(Error::Transport(reason));
+                if attempt == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    let response = response
+        .ok_or_else(|| last_error.unwrap_or_else(|| Error::Transport("fetch failed".into())))?;
+    if !(200..300).contains(&response.status) {
+        return Err(map_api_http_error(response.status, &response.body));
+    }
+    if response.truncated {
+        return Err(Error::Unresolved {
+            code: "invalid_response",
+            message: format!("the X API response exceeded {API_MAX_BYTES} bytes"),
+        });
+    }
+    Ok(response.body)
+}
+
+fn map_api_http_error(status: u16, body: &[u8]) -> Error {
+    let detail = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("detail")
+                .or_else(|| value.get("message"))
+                .or_else(|| value.get("title"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    value
+                        .get("errors")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|errors| errors.first())
+                        .and_then(|e| {
+                            e.get("message")
+                                .or_else(|| e.get("detail"))
+                                .or_else(|| e.get("title"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        })
+                })
+        });
+    let suffix = detail.map(|d| format!(": {d}")).unwrap_or_default();
+    let (code, message) = match status {
+        400 => (
+            "bad_request",
+            format!("X API rejected the request (400){suffix}"),
+        ),
+        401 => (
+            "unauthorized",
+            format!("X API rejected the bearer token (401){suffix}"),
+        ),
+        403 => (
+            "forbidden",
+            format!("X API denied access to this resource (403){suffix}"),
+        ),
+        404 => ("not_found", format!("post not found (404){suffix}")),
+        429 => (
+            "rate_limited",
+            format!("X API rate limit exceeded (429){suffix}"),
+        ),
+        other => ("http_status", format!("X API answered {other}{suffix}")),
+    };
+    Error::Unresolved { code, message }
+}
+
+/// Fetches a single post by ID from `GET https://api.x.com/2/tweets/{id}`.
+pub(crate) async fn fetch_tweet<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    id: &str,
+    token: &str,
+) -> Result<(post::ApiTweet, post::ApiStore), Error>
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    let url = post::api_tweet_url(id);
+    let body = fetch_x_api(ctx, &url, token).await?;
+    let parsed: post::ApiResponse =
+        serde_json::from_slice(&body).map_err(|error| Error::Unresolved {
+            code: "invalid_response",
+            message: format!("could not parse X API response for post {id}: {error}"),
+        })?;
+    let Some(tweet) = parsed.data else {
+        let (code, message) = post::api_error_status(&parsed.errors, id);
+        return Err(Error::Unresolved { code, message });
+    };
+    let mut store = post::ApiStore::default();
+    store.insert_tweet(tweet.clone());
+    if let Some(includes) = parsed.includes {
+        store.merge_includes(includes);
+    }
+    Ok((tweet, store))
+}
+
+/// Fetches one or more posts from the official X API v2, using the single
+/// endpoint for 1 ID and chunked parallel `GET /2/tweets?ids=…` calls for more.
+pub(crate) async fn fetch_tweets_batch<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    ids: &[&str],
+    token: &str,
+) -> Result<post::ApiBatchResponse, Error>
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    if ids.is_empty() {
+        return Ok(post::ApiBatchResponse::default());
+    }
+    if ids.len() == 1 {
+        let url = post::api_tweet_url(ids[0]);
+        let body = fetch_x_api(ctx, &url, token).await?;
+        let parsed: post::ApiResponse =
+            serde_json::from_slice(&body).map_err(|error| Error::Unresolved {
+                code: "invalid_response",
+                message: format!("could not parse X API response: {error}"),
+            })?;
+        return Ok(post::ApiBatchResponse {
+            data: parsed.data.into_iter().collect(),
+            includes: parsed.includes,
+            errors: parsed.errors,
+        });
+    }
+    type BoxedBatch<'a> = Pin<Box<dyn Future<Output = Result<post::ApiBatchResponse, Error>> + 'a>>;
+    let fetches: Vec<BoxedBatch<'_>> = ids
+        .chunks(API_BATCH_MAX)
+        .map(|chunk| {
+            let url = post::api_tweets_url(chunk);
+            let fut: BoxedBatch<'_> = Box::pin(async move {
+                let body = fetch_x_api(ctx, &url, token).await?;
+                serde_json::from_slice::<post::ApiBatchResponse>(&body).map_err(|error| {
+                    Error::Unresolved {
+                        code: "invalid_response",
+                        message: format!("could not parse X API batch response: {error}"),
+                    }
+                })
+            });
+            fut
+        })
+        .collect();
+    let mut combined = post::ApiBatchResponse::default();
+    let mut includes = post::ApiIncludes::default();
+    let mut any_includes = false;
+    for result in join_all(fetches).await {
+        let part = result?;
+        combined.data.extend(part.data);
+        combined.errors.extend(part.errors);
+        if let Some(inc) = part.includes {
+            any_includes = true;
+            includes.tweets.extend(inc.tweets);
+            includes.users.extend(inc.users);
+            includes.media.extend(inc.media);
+            includes.polls.extend(inc.polls);
+        }
+    }
+    if any_includes {
+        combined.includes = Some(includes);
+    }
+    Ok(combined)
+}
+
+fn plan_for_mapped_slot(raw: Slot, root_slot: Slot) -> Option<MediaPlan> {
+    match (root_slot, raw) {
+        (Slot::Post, Slot::Post) => Some(POST_PLAN),
+        (Slot::Post, Slot::Quote) => Some(QUOTE_PLAN),
+        (Slot::Post, Slot::QuoteQuote) => Some(NESTED_PLAN),
+        (Slot::Quote, Slot::Post) => Some(QUOTE_PLAN),
+        (Slot::Quote, Slot::Quote) => Some(NESTED_PLAN),
+        _ => None,
+    }
+}
+
+fn slot_has_affiliate(post: &Post, slot: Slot) -> bool {
+    match slot {
+        Slot::Post => post.author.affiliate.is_some(),
+        Slot::Quote => post
+            .quote
+            .as_deref()
+            .is_some_and(|q| q.author.affiliate.is_some()),
+        Slot::QuoteQuote => post
+            .quote
+            .as_deref()
+            .and_then(|q| q.quote.as_deref())
+            .is_some_and(|n| n.author.affiliate.is_some()),
+    }
+}
+
+fn collect_planned_jobs(
+    ctx: &Ctx<'_, impl Fetch, impl Lookup, impl Cache, impl Clock>,
+    built: &post::BuiltPost,
+    root_slot: Slot,
+    seen: &mut BTreeSet<(Slot, JobSlot)>,
+) -> Vec<(Slot, Vec<Job>)> {
+    if !ctx.opts.media {
+        return Vec::new();
+    }
+    let content_width = (ctx.opts.width.clamp(100.0, 600.0) - 32.0).max(1.0);
+    let dpr = if ctx.opts.dpr.is_finite() && ctx.opts.dpr > 0.0 {
+        ctx.opts.dpr
+    } else {
+        2.0
+    };
+    let mut batches = Vec::with_capacity(built.media_slots.len());
+    for entry in &built.media_slots {
+        let Some(plan) = plan_for_mapped_slot(entry.slot, root_slot) else {
+            continue;
+        };
+        let affiliate = slot_has_affiliate(&built.post, entry.slot);
+        let jobs: Vec<Job> = media_jobs(entry, plan, dpr, content_width, affiliate)
+            .into_iter()
+            .filter(|job| seen.insert((plan.slot, job.slot)))
+            .collect();
+        if !jobs.is_empty() {
+            batches.push((plan.slot, jobs));
+        }
+    }
+    batches
+}
+
+struct FollowupOutcome {
+    post: Option<Post>,
+    batches: Vec<(Slot, Vec<Job>)>,
+    results: Vec<(Option<MediaAsset>, String, Vec<String>)>,
+    warnings: Vec<String>,
+}
+
+/// Fetches missing level-2 quoted tweets, media source tweets, or quoted-tweet
+/// polls in one batch and immediately downloads any newly discovered images.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_followup<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    id: &str,
+    token: &str,
+    base_store: post::ApiStore,
+    missing_ids: &[String],
+    now: Option<&str>,
+    now_ms: u64,
+    budget: usize,
+    root_slot: Slot,
+    mut seen_jobs: BTreeSet<(Slot, JobSlot)>,
+) -> FollowupOutcome
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    let mut outcome = FollowupOutcome {
+        post: None,
+        batches: Vec::new(),
+        results: Vec::new(),
+        warnings: Vec::new(),
+    };
+    if missing_ids.is_empty() {
+        return outcome;
+    }
+    let refs: Vec<&str> = missing_ids.iter().map(String::as_str).collect();
+    let batch = match fetch_tweets_batch(ctx, &refs, token).await {
+        Ok(batch) => batch,
+        Err(error) => {
+            outcome.warnings.push(format!(
+                "could not resolve referenced post(s) {}: {}",
+                refs.join(", "),
+                error.message()
+            ));
+            return outcome;
+        }
+    };
+    let mut store = base_store;
+    for tweet in batch.data {
+        store.insert_tweet(tweet);
+    }
+    if let Some(includes) = batch.includes {
+        store.merge_includes(includes);
+    }
+    if let Some(rebuilt) = post::build_post(&store, id, now, now_ms, budget) {
+        let batches = collect_planned_jobs(ctx, &rebuilt, root_slot, &mut seen_jobs);
+        let results = fetch_job_batches(ctx, &batches).await;
+        outcome.post = Some(rebuilt.post);
+        outcome.batches = batches;
+        outcome.results = results;
+    }
+    outcome
 }
 
 async fn resolve_post_url<F, L, C, K>(
@@ -707,20 +1114,20 @@ where
     C: Cache,
     K: Clock,
 {
-    let PagePost {
-        tweet,
-        mut post,
-        html,
-        app_version,
-        pinned,
-    } = post_from_page(
-        ctx,
-        id,
-        post::status_handle(input).as_deref(),
-        ctx.opts.limits.max_quote_depth,
-    )
-    .await?;
-    if pinned {
+    let token = x_api_token(ctx)?;
+    let (tweet, store) = fetch_tweet(ctx, id, &token).await?;
+    let now = ctx.now_iso();
+    let now_ms = ctx.now_ms();
+    let budget = ctx.opts.limits.max_quote_depth;
+    let built = post::build_post(&store, id, now.as_deref(), now_ms, budget).ok_or_else(|| {
+        Error::Unresolved {
+            code: "not_found",
+            message: format!("post {id} was not returned by the X API"),
+        }
+    })?;
+
+    let mut post = built.post.clone();
+    if built.pinned {
         post.social_context = Some(xeet_core::model::SocialContext::Pinned);
     }
     let mut resolved = Resolved {
@@ -730,122 +1137,178 @@ where
         source: Source {
             url: Some(input.to_string()),
             id: Some(id.to_string()),
-            app_version,
-            page_html: Some(html),
-            pinned,
+            app_version: None,
+            page_html: None,
+            pinned: built.pinned,
         },
         warnings: Vec::new(),
     };
-    if ctx.opts.media {
-        // The post, its quote and the quote's own quote, as one wave: their
-        // images are independent, and the order keeps the roles deterministic.
-        let mut payloads: Vec<(&serde_json::Value, MediaPlan)> = vec![(&tweet, POST_PLAN)];
-        if let Some(quoted) = quoted_payload(&tweet) {
-            payloads.push((quoted, QUOTE_PLAN));
-            // X's nested preview draws the quoted post's own quote as a compact
-            // row: a 16 px avatar and one 64×64 thumbnail.
-            if let Some(nested) = quoted_payload(quoted) {
-                payloads.push((nested, NESTED_PLAN));
+
+    let mut seen_jobs = BTreeSet::new();
+    let wave1_batches = collect_planned_jobs(ctx, &built, Slot::Post, &mut seen_jobs);
+    let has_quote_ref = budget > 0 && tweet.referenced_tweets.iter().any(|r| r.kind == "quoted");
+    // X's precedence rule: media, a quote, or a poll always beats a link card,
+    // so skip crawling external pages (and downloading unused card images) when
+    // the post already carries one — keeping `display` URLs from the X API.
+    let has_attachment = !resolved.post.media.is_empty()
+        || resolved.post.quote.is_some()
+        || resolved.post.poll.is_some()
+        || has_quote_ref;
+    let link_urls = select_link_urls(ctx, &resolved, Some(&built.link_info));
+
+    let (wave1_results, followup, link_results) = join3(
+        fetch_job_batches(ctx, &wave1_batches),
+        resolve_followup(
+            ctx,
+            id,
+            &token,
+            store,
+            &built.missing_tweet_ids,
+            now.as_deref(),
+            now_ms,
+            budget,
+            Slot::Post,
+            seen_jobs,
+        ),
+        async {
+            if has_attachment {
+                Vec::new()
+            } else {
+                crawl_selected_links(ctx, &link_urls).await
             }
+        },
+    )
+    .await;
+
+    if let Some(mut updated) = followup.post {
+        if built.pinned {
+            updated.social_context = Some(xeet_core::model::SocialContext::Pinned);
         }
-        inline_media(ctx, &mut resolved, &payloads).await;
+        resolved.post = updated;
     }
-    fill_links(ctx, &mut resolved).await;
+    apply_job_batches(ctx, &mut resolved, &wave1_batches, wave1_results);
+    apply_job_batches(ctx, &mut resolved, &followup.batches, followup.results);
+    resolved.warnings.extend(followup.warnings);
+
+    if has_attachment {
+        populate_skipped_api_links(&mut resolved, link_urls, &built.link_info);
+    } else {
+        apply_link_results(ctx, &mut resolved, link_urls, link_results);
+    }
     Ok(resolved)
 }
 
-/// The composer's quote: a **trailing** status URL in a draft.
-///
-/// X's composer does not ask whether a link looks like a post: when a draft ends
-/// with an `x.com`/`twitter.com` status URL, it attaches that post as the quote
-/// and `rules` hides the URL — it claims it only when the quoted post's handle
-/// matches the link's (`rules::trailing_attachment_entities`). The resolver's
-/// job is the other half: fetch the post and put it in `post.quote`, so the cell
-/// draws a quote card instead of a stray link.
-///
-/// Which URL, exactly:
-///
-/// - the **last** status URL in the text — a quote is what a draft ends with;
-/// - only when nothing but whitespace follows it: a link mid-sentence is a link,
-///   not a quote (this is also what makes the rule idempotent for a pasted post);
-/// - `x.com`, `twitter.com`, `www.` and `mobile.` forms; `/<name>/status/<id>`,
-///   `/<name>/statuses/<id>`, `/i/status/<id>`, `/i/web/status/<id>`; with the
-///   `?s=20&t=…`, `/photo/1` or `/video/1` suffix a share sheet adds;
-/// - never the post being written (there is no such post yet).
-///
-/// One level only: a quoted post's own quote is dropped, because X's quote card
-/// shows one card. In a captured page that inner quote is a
-/// `nested_quoted_tweet_results`, and the client draws its text as a link.
-async fn attach_quote_from_text<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>, resolved: &mut Resolved)
-where
-    F: Fetch,
-    L: Lookup,
-    C: Cache,
-    K: Clock,
-{
-    if resolved.post.quote.is_some() {
-        return;
-    }
-    let text = resolved.post.text.clone();
-    let parsed = xeet_text::parse(&text);
+/// The trailing `x.com`/`twitter.com` status ID of a draft, if any.
+fn trailing_quote_id(text: &str) -> Option<String> {
+    let parsed = xeet_text::parse(text);
     let chars: Vec<char> = text.chars().collect();
-    let mut trailing: Option<(String, Option<String>)> = None;
     for entity in parsed.entities.iter().rev() {
         let xeet_text::EntityKind::Url { expanded, .. } = &entity.kind else {
             continue;
         };
-        // Only whitespace may follow the link.
         if chars[entity.end.min(chars.len())..]
             .iter()
             .any(|c| !c.is_whitespace())
         {
             break;
         }
-        // `/status/<id>/video/1` and `/status/<id>/photo/1` are "Post video" /
-        // "Post photo" — an attachment, not a quote — so a draft that ends with
-        // one has no quote at all.
         if attach::is_media_url(expanded) {
-            return;
+            return None;
         }
         if let Some(id) = status_id(expanded) {
-            trailing = Some((id, post::status_handle(expanded)));
-            break;
+            return Some(id);
         }
     }
-    let Some((id, handle)) = trailing else {
-        return;
-    };
-    // The fetched post becomes `post.quote`, i.e. level 1, so it may only carry
-    // one level of its own: that is `post.quote.quote`.
-    let budget = ctx.opts.limits.max_quote_depth.saturating_sub(1);
-    match post_from_page(ctx, &id, handle.as_deref(), budget).await {
-        Ok(PagePost {
-            tweet, mut post, ..
-        }) => {
-            // Two levels: the fetched post already carries its own quote (it came
-            // through `payload_to_post`, which stops at `QUOTE_DEPTH`), so it is
-            // kept rather than cleared — that is `post.quote.quote`. Its own
-            // `quote` is `None` by construction, so a third level cannot appear.
+    None
+}
+
+struct QuoteOutcome {
+    quote: Option<Post>,
+    wave1_batches: Vec<(Slot, Vec<Job>)>,
+    wave1_results: Vec<(Option<MediaAsset>, String, Vec<String>)>,
+    wave2_batches: Vec<(Slot, Vec<Job>)>,
+    wave2_results: Vec<(Option<MediaAsset>, String, Vec<String>)>,
+    warnings: Vec<String>,
+}
+
+impl QuoteOutcome {
+    fn apply<F, L, C, K>(self, ctx: &Ctx<'_, F, L, C, K>, resolved: &mut Resolved)
+    where
+        F: Fetch,
+        L: Lookup,
+        C: Cache,
+        K: Clock,
+    {
+        if let Some(mut post) = self.quote {
             post.social_context = None;
             resolved.post.quote = Some(Box::new(post));
-            if ctx.opts.media {
-                // The quote and the quote's own quote, fetched as one wave.
-                let mut payloads: Vec<(&serde_json::Value, MediaPlan)> = vec![(&tweet, QUOTE_PLAN)];
-                if let Some(nested) = quoted_payload(&tweet) {
-                    payloads.push((nested, NESTED_PLAN));
-                }
-                inline_media(ctx, resolved, &payloads).await;
-            }
+            apply_job_batches(ctx, resolved, &self.wave1_batches, self.wave1_results);
+            apply_job_batches(ctx, resolved, &self.wave2_batches, self.wave2_results);
         }
-        Err(error) => resolved.warnings.push(format!(
-            "the quoted post {id} could not be resolved: {}",
-            error.message()
-        )),
+        resolved.warnings.extend(self.warnings);
     }
 }
 
-fn quoted_payload(tweet: &serde_json::Value) -> Option<&serde_json::Value> {
-    post::quote_payload(tweet)
+/// Resolves a draft's trailing quote URL (and its own quote up to
+/// `max_quote_depth - 1`) without mutating [`Resolved`], so it can run
+/// concurrently with link crawls.
+async fn fetch_quote_post<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>, id: &str) -> QuoteOutcome
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    let empty_err = |message: String| QuoteOutcome {
+        quote: None,
+        wave1_batches: Vec::new(),
+        wave1_results: Vec::new(),
+        wave2_batches: Vec::new(),
+        wave2_results: Vec::new(),
+        warnings: vec![format!(
+            "the quoted post {id} could not be resolved: {message}"
+        )],
+    };
+    let token = match x_api_token(ctx) {
+        Ok(token) => token,
+        Err(error) => return empty_err(error.message()),
+    };
+    let (_, store) = match fetch_tweet(ctx, id, &token).await {
+        Ok(pair) => pair,
+        Err(error) => return empty_err(error.message()),
+    };
+    let now = ctx.now_iso();
+    let now_ms = ctx.now_ms();
+    let budget = ctx.opts.limits.max_quote_depth.saturating_sub(1);
+    let Some(built) = post::build_post(&store, id, now.as_deref(), now_ms, budget) else {
+        return empty_err(format!("post {id} was not returned by the X API"));
+    };
+    let mut seen_jobs = BTreeSet::new();
+    let wave1_batches = collect_planned_jobs(ctx, &built, Slot::Quote, &mut seen_jobs);
+    let (wave1_results, followup) = join2(
+        fetch_job_batches(ctx, &wave1_batches),
+        resolve_followup(
+            ctx,
+            id,
+            &token,
+            store,
+            &built.missing_tweet_ids,
+            now.as_deref(),
+            now_ms,
+            budget,
+            Slot::Quote,
+            seen_jobs,
+        ),
+    )
+    .await;
+    QuoteOutcome {
+        quote: Some(followup.post.unwrap_or(built.post)),
+        wave1_batches,
+        wave1_results,
+        wave2_batches: followup.batches,
+        wave2_results: followup.results,
+        warnings: followup.warnings,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +1316,7 @@ fn quoted_payload(tweet: &serde_json::Value) -> Option<&serde_json::Value> {
 // ---------------------------------------------------------------------------
 
 /// Where one fetched image goes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum JobSlot {
     /// Post media at this index.
     Media(usize),
@@ -866,7 +1329,7 @@ enum JobSlot {
     Badge,
 }
 
-/// One image a payload needs: the variant URL, the payload URL it came from,
+/// One image a slot needs: the variant URL, the payload URL it came from,
 /// and the slot it fills.
 struct Job {
     slot: JobSlot,
@@ -878,65 +1341,27 @@ struct Job {
     fallback: Option<String>,
 }
 
-/// The post one slot's images belong to, when it is there to fill.
-fn slot_post(post: &Post, slot: Slot) -> Option<&Post> {
-    match slot {
-        Slot::Post => Some(post),
-        Slot::Quote => post.quote.as_deref(),
-        Slot::QuoteQuote => post
-            .quote
-            .as_deref()
-            .and_then(|quote| quote.quote.as_deref()),
-    }
-}
-
-/// Every image `tweet` fills for `plan`, in the order their roles are applied.
-///
-/// Pure — it reads the payload, the plan and whether the target draws an
-/// affiliation badge — so the post, its quote and the quote's own quote can all
-/// be planned before any of their bytes are fetched.
+/// Every image `entry` fills for `plan`, in the order their roles are applied.
 fn media_jobs(
-    tweet: &serde_json::Value,
+    entry: &post::SlotMedia,
     plan: MediaPlan,
     dpr: f32,
     content_width: f32,
     affiliate: bool,
 ) -> Vec<Job> {
-    let mut entries: Vec<&serde_json::Value> = tweet
-        .get("media_entities2")
-        .and_then(serde_json::Value::as_array)
-        .map(|media| {
-            media
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .pointer("/original_info/width")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                        > 0
-                        && entry
-                            .pointer("/original_info/height")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0)
-                            > 0
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if plan.only_first {
-        entries.truncate(1);
-    }
-    let count = entries.len();
+    let items = if plan.only_first && entry.items.len() > 1 {
+        &entry.items[..1]
+    } else {
+        entry.items.as_slice()
+    };
+    let count = items.len();
     let variant = plan.variant.unwrap_or_else(|| {
         media::variant_for(media::slot_width(count, content_width, plan.layout), dpr)
     });
 
     let mut jobs: Vec<Job> = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(base) = entry
-            .get("media_url_https")
-            .and_then(serde_json::Value::as_str)
-        else {
+    for (index, item) in items.iter().enumerate() {
+        let Some(base) = item.base_url.as_deref() else {
             continue;
         };
         let Some(url) = media::variant_url(base, variant) else {
@@ -950,11 +1375,7 @@ fn media_jobs(
             role: format!("{}media:{index}", plan.prefix),
         });
     }
-    // Avatar, at the size X's own srcset picks for this slot and dpr.
-    if let Some(base) = tweet
-        .pointer("/core/user_results/result/avatar/image_url")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(base) = entry.avatar_url.as_deref() {
         let avatar_variant = media::avatar_variant_for(plan.avatar_css, dpr);
         if let Some(url) = media::avatar_url_for(base, avatar_variant) {
             jobs.push(Job {
@@ -966,40 +1387,24 @@ fn media_jobs(
             });
         }
     }
-    // "Post video"/"Post photo": the author of the media's original post, at the
-    // 16 px attribution-chip size (`ESPN.html` credits `@NFL`).
     let source_variant = media::avatar_variant_for(media::AVATAR_COMPACT_CSS, dpr);
-    if let Some(media_entries) = tweet
-        .get("media_entities2")
-        .and_then(serde_json::Value::as_array)
-    {
-        for (index, entry) in media_entries.iter().enumerate() {
-            let Some(avatar) = entry
-                .pointer("/source_user_results/result/avatar/image_url")
-                .and_then(serde_json::Value::as_str)
-            else {
-                continue;
-            };
-            let Some(href) = media::avatar_url_for(avatar, source_variant) else {
-                continue;
-            };
-            jobs.push(Job {
-                slot: JobSlot::Source(index),
-                url: href,
-                variant: source_variant,
-                role: format!("{}media:{index} source avatar", plan.prefix),
-                fallback: None,
-            });
-        }
+    for (index, item) in items.iter().enumerate() {
+        let Some(avatar) = item.source_avatar_url.as_deref() else {
+            continue;
+        };
+        let Some(href) = media::avatar_url_for(avatar, source_variant) else {
+            continue;
+        };
+        jobs.push(Job {
+            slot: JobSlot::Source(index),
+            url: href,
+            variant: source_variant,
+            role: format!("{}media:{index} source avatar", plan.prefix),
+            fallback: None,
+        });
     }
-    // The affiliation badge is the payload's own URL, as X draws it.
     if affiliate {
-        if let Some(base) = tweet
-            .pointer(
-                "/core/user_results/result/identity_profile_labels_highlighted_label/label/badge/url",
-            )
-            .and_then(serde_json::Value::as_str)
-        {
+        if let Some(base) = entry.badge_url.as_deref() {
             jobs.push(Job {
                 slot: JobSlot::Badge,
                 url: base.to_string(),
@@ -1012,48 +1417,17 @@ fn media_jobs(
     jobs
 }
 
-/// Fills every image slot the payloads name.
-///
-/// `payloads` is the post followed by its quote and the quote's own quote, in
-/// the order their roles are applied. Their jobs are planned first and fetched
-/// as one wave — the payloads are independent — and the results are then applied
-/// in that same order, so `source.media` keys and warnings read exactly as they
-/// would one payload at a time. Four photos, an avatar and a badge cost one
-/// round trip; so do a post, its quote and that quote's quote.
-async fn inline_media<F, L, C, K>(
+/// Fetches every planned image job in one concurrent wave.
+async fn fetch_job_batches<F, L, C, K>(
     ctx: &Ctx<'_, F, L, C, K>,
-    resolved: &mut Resolved,
-    payloads: &[(&serde_json::Value, MediaPlan)],
-) where
+    batches: &[(Slot, Vec<Job>)],
+) -> Vec<(Option<MediaAsset>, String, Vec<String>)>
+where
     F: Fetch,
     L: Lookup,
     C: Cache,
     K: Clock,
 {
-    let content_width = (ctx.opts.width.clamp(100.0, 600.0) - 32.0).max(1.0);
-    let dpr = if ctx.opts.dpr.is_finite() && ctx.opts.dpr > 0.0 {
-        ctx.opts.dpr
-    } else {
-        2.0
-    };
-    // Planning reads the post only to learn which slots are there to fill: a
-    // quote the payload did not turn out to have fetches nothing, which is what
-    // the per-payload call did by returning early.
-    let mut batches: Vec<(MediaPlan, Vec<Job>)> = Vec::with_capacity(payloads.len());
-    for &(tweet, plan) in payloads {
-        let jobs = match slot_post(&resolved.post, plan.slot) {
-            Some(post) => media_jobs(
-                tweet,
-                plan,
-                dpr,
-                content_width,
-                post.author.affiliate.is_some(),
-            ),
-            None => Vec::new(),
-        };
-        batches.push((plan, jobs));
-    }
-
     let fetches: Vec<BoxedFetch<'_>> = batches
         .iter()
         .flat_map(|(_, jobs)| jobs.iter())
@@ -1082,11 +1456,27 @@ async fn inline_media<F, L, C, K>(
             fut
         })
         .collect();
-    let results = join_all(fetches).await;
-    let mut results = results.into_iter();
+    if fetches.is_empty() {
+        return Vec::new();
+    }
+    join_all(fetches).await
+}
 
+/// Applies fetched image results to `resolved` in deterministic slot order.
+fn apply_job_batches<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    resolved: &mut Resolved,
+    batches: &[(Slot, Vec<Job>)],
+    results: Vec<(Option<MediaAsset>, String, Vec<String>)>,
+) where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    let mut results = results.into_iter();
     let mut warnings: Vec<String> = Vec::new();
-    for (plan, jobs) in &batches {
+    for (slot, jobs) in batches {
         for (job, (asset, url, job_warnings)) in jobs.iter().zip(results.by_ref()) {
             warnings.extend(job_warnings);
             let Some(asset) = asset else {
@@ -1098,7 +1488,7 @@ async fn inline_media<F, L, C, K>(
                 }
                 continue;
             };
-            let target = match plan.slot {
+            let target = match slot {
                 Slot::Post => &mut resolved.post,
                 Slot::Quote => match resolved.post.quote.as_mut() {
                     Some(quote) => quote,
@@ -1117,13 +1507,8 @@ async fn inline_media<F, L, C, K>(
             match job.slot {
                 JobSlot::Media(index) => {
                     if let Some(item) = target.media.get_mut(index) {
-                        // For a video or an animated GIF this is the poster
-                        // frame, which is what `Media::data` means
-                        // (`docs/MEDIA.md`).
                         item.data = asset.data.clone();
                     }
-                    // Keyed by the variant URL, as before, even when the bytes
-                    // came from the original.
                     if ctx.opts.media {
                         resolved.media.insert(job.url.clone(), asset);
                     }
@@ -1157,12 +1542,87 @@ async fn inline_media<F, L, C, K>(
 /// and the warnings it produced.
 type BoxedFetch<'a> = Pin<Box<dyn Future<Output = (Option<MediaAsset>, String, Vec<String>)> + 'a>>;
 
+/// Drives two futures concurrently on the stack without boxing.
+async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: Future,
+    F2: Future,
+{
+    let mut f1 = pin!(f1);
+    let mut f2 = pin!(f2);
+    let mut o1 = None;
+    let mut o2 = None;
+    core::future::poll_fn(|cx| {
+        if o1.is_none() {
+            if let Poll::Ready(v) = f1.as_mut().poll(cx) {
+                o1 = Some(v);
+            }
+        }
+        if o2.is_none() {
+            if let Poll::Ready(v) = f2.as_mut().poll(cx) {
+                o2 = Some(v);
+            }
+        }
+        if o1.is_some() && o2.is_some() {
+            Poll::Ready((o1.take().unwrap(), o2.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Drives three futures concurrently on the stack without boxing.
+async fn join3<F1, F2, F3>(f1: F1, f2: F2, f3: F3) -> (F1::Output, F2::Output, F3::Output)
+where
+    F1: Future,
+    F2: Future,
+    F3: Future,
+{
+    let (a, (b, c)) = join2(f1, join2(f2, f3)).await;
+    (a, b, c)
+}
+
+/// Removes an in-flight key and wakes every waiter if the leader completes or is
+/// dropped (cancelled).
+struct WakeOnDrop<'a> {
+    map: &'a RefCell<BTreeMap<String, Vec<Waker>>>,
+    key: Option<String>,
+}
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let waiters = self.map.borrow_mut().remove(&key).unwrap_or_default();
+            for waker in waiters {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Waits until `key` is no longer present in `inflight`.
+async fn wait_inflight(inflight: &RefCell<BTreeMap<String, Vec<Waker>>>, key: &str) {
+    core::future::poll_fn(|cx| {
+        let mut map = inflight.borrow_mut();
+        match map.get_mut(key) {
+            Some(waiters) => {
+                if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    waiters.push(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+            None => Poll::Ready(()),
+        }
+    })
+    .await;
+}
+
 /// Drives every future to completion together and returns their outputs in
 /// order. The resolver has no runtime of its own, so this is the whole of its
-/// concurrency: one poll per wake-up over the futures still pending. With a
-/// host whose fetch is truly asynchronous (a browser, Node) the requests are in
-/// flight at once; with a blocking host each completes on its first poll, which
-/// is exactly the sequential behavior.
+/// concurrency: one poll per wake-up over the futures still pending. With an
+/// async host (Node, browser, or `xeet-resolve-net`'s thread-pool host) every
+/// request runs in parallel.
 async fn join_all<'a, T>(futures: Vec<Pin<Box<dyn Future<Output = T> + 'a>>>) -> Vec<T> {
     let mut pending: Vec<Option<Pin<Box<dyn Future<Output = T> + 'a>>>> =
         futures.into_iter().map(Some).collect();
@@ -1172,18 +1632,18 @@ async fn join_all<'a, T>(futures: Vec<Pin<Box<dyn Future<Output = T> + 'a>>>) ->
         for (slot, out) in pending.iter_mut().zip(done.iter_mut()) {
             if let Some(future) = slot {
                 match future.as_mut().poll(cx) {
-                    core::task::Poll::Ready(value) => {
+                    Poll::Ready(value) => {
                         *out = Some(value);
                         *slot = None;
                     }
-                    core::task::Poll::Pending => waiting = true,
+                    Poll::Pending => waiting = true,
                 }
             }
         }
         if waiting {
-            core::task::Poll::Pending
+            Poll::Pending
         } else {
-            core::task::Poll::Ready(
+            Poll::Ready(
                 done.iter_mut()
                     .map(|v| v.take().expect("every future finished"))
                     .collect(),
@@ -1206,19 +1666,70 @@ where
     C: Cache,
     K: Clock,
 {
+    let outcome = loop {
+        if let Some(memo) = ctx.images_memo.borrow().get(url).cloned() {
+            break memo;
+        }
+        if ctx.images_inflight.borrow().contains_key(url) {
+            wait_inflight(&ctx.images_inflight, url).await;
+            continue;
+        }
+        ctx.images_inflight
+            .borrow_mut()
+            .insert(url.to_string(), Vec::new());
+        let _guard = WakeOnDrop {
+            map: &ctx.images_inflight,
+            key: Some(url.to_string()),
+        };
+        let fetched = load_image_uncached_memo(ctx, url).await;
+        ctx.images_memo
+            .borrow_mut()
+            .insert(url.to_string(), fetched.clone());
+        break fetched;
+    };
+    match outcome {
+        MemoImage::Ok {
+            data,
+            bytes,
+            width,
+            height,
+        } => {
+            // X's 144×144 minimum is a *card* rule (docs/LINK-CARDS.md); avatars are
+            // 128px at 3x by X's own srcset, so the floor applies only to card images.
+            if role == "card" && (width < cards::IMAGE_MIN_SIZE || height < cards::IMAGE_MIN_SIZE) {
+                warnings.push(format!(
+                    "the card image is {width}×{height}; X needs 144×144, so it is dropped"
+                ));
+                return None;
+            }
+            Some(MediaAsset {
+                variant: variant.to_string(),
+                bytes,
+                width,
+                height,
+                role: role.to_string(),
+                data: ctx.opts.media.then_some(data),
+            })
+        }
+        MemoImage::Err(reason) => {
+            warnings.push(format!("could not load {role}: {reason}"));
+            None
+        }
+    }
+}
+
+async fn load_image_uncached_memo<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>, url: &str) -> MemoImage
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
     let key = format!("img:{url}");
-    let cached = cache_get(ctx, &key, ctx.opts.cache_ttl_ms)
-        .await
-        .and_then(|value| decode_cached_image(&value));
-    if let Some((bytes, _content_type)) = cached {
-        return Some(MediaAsset {
-            variant: variant.to_string(),
-            bytes: bytes.len(),
-            width: image::dimensions(&bytes).map(|dims| dims.0).unwrap_or(0),
-            height: image::dimensions(&bytes).map(|dims| dims.1).unwrap_or(0),
-            role: role.to_string(),
-            data: ctx.opts.media.then(|| b64(&bytes)),
-        });
+    if let Some(value) = cache_get(ctx, &key, ctx.opts.cache_ttl_ms).await {
+        if let Some(cached) = decode_cached_image(&value) {
+            return cached;
+        }
     }
     let response = match fetch_bytes(
         ctx,
@@ -1230,17 +1741,10 @@ where
     .await
     {
         Ok(response) => response,
-        Err(error) => {
-            warnings.push(format!("could not load {role}: {}", error.message()));
-            return None;
-        }
+        Err(error) => return MemoImage::Err(error.message()),
     };
     if !(200..300).contains(&response.status) {
-        warnings.push(format!(
-            "could not load {role}: {url} answered {}",
-            response.status
-        ));
-        return None;
+        return MemoImage::Err(format!("{url} answered {}", response.status));
     }
     let content_type = response
         .header("content-type")
@@ -1251,45 +1755,28 @@ where
         .trim()
         .to_ascii_lowercase();
     if image::extension_for(&content_type).is_none() {
-        warnings.push(format!(
-            "could not load {role}: {} is {content_type}, not JPG/PNG/WEBP/GIF",
-            url
-        ));
-        return None;
+        return MemoImage::Err(format!("{url} is {content_type}, not JPG/PNG/WEBP/GIF"));
     }
     if response.truncated || response.body.len() > ctx.opts.image_bytes {
-        warnings.push(format!(
-            "could not load {role}: {url} is over {} bytes",
-            ctx.opts.image_bytes
-        ));
-        return None;
+        return MemoImage::Err(format!("{url} is over {} bytes", ctx.opts.image_bytes));
     }
     let Some((width, height)) = image::dimensions(&response.body) else {
-        warnings.push(format!(
-            "could not load {role}: {url} is not a readable image"
-        ));
-        return None;
+        return MemoImage::Err(format!("{url} is not a readable image"));
     };
-    // X's 144×144 minimum is a *card* rule (docs/LINK-CARDS.md); avatars are
-    // 128px at 3x by X's own srcset, so the floor applies only to card images.
-    if role == "card" && (width < cards::IMAGE_MIN_SIZE || height < cards::IMAGE_MIN_SIZE) {
-        warnings.push(format!(
-            "the card image is {width}×{height}; X needs 144×144, so it is dropped"
-        ));
-        return None;
-    }
-    // One encoding for both readers: the cache entry carries the same base64
-    // `MediaAsset::data` hands the caller, so the bytes are encoded once.
+    let bytes = response.body.len();
     let encoded = b64(&response.body);
-    cache_set(ctx, &key, &encode_cached_image(&encoded, &content_type)).await;
-    Some(MediaAsset {
-        variant: variant.to_string(),
-        bytes: response.body.len(),
+    cache_set(
+        ctx,
+        &key,
+        &encode_cached_image(&encoded, &content_type, bytes, width, height),
+    )
+    .await;
+    MemoImage::Ok {
+        data: encoded,
+        bytes,
         width,
         height,
-        role: role.to_string(),
-        data: ctx.opts.media.then_some(encoded),
-    })
+    }
 }
 
 /// The named variants a failed `pbs.twimg.com` fetch is retried at, largest
@@ -1368,87 +1855,115 @@ where
 // Links
 // ---------------------------------------------------------------------------
 
-/// How many of a post's URLs are crawled at once. X cards one link and a draft
-/// four, so this is one wave for a normal post; a wider `max_links` takes a few
-/// waves rather than opening a hundred sockets.
-const LINK_CONCURRENCY: usize = 4;
+/// How many of a post's URLs are crawled at once. Large enough that any normal
+/// post finishes in one wave while bounding socket fan-out when `max_links` is
+/// raised.
+const LINK_CONCURRENCY: usize = 16;
 
 /// One link crawl in flight: the outcome the apply loop folds in, in order.
 type BoxedLink<'a> = Pin<Box<dyn Future<Output = Result<ResolvedLink, Error>> + 'a>>;
 
-async fn fill_links<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>, resolved: &mut Resolved)
+struct SelectedLink {
+    /// Token as written in `post.text` (key of `post.links`).
+    written: String,
+    /// Scheme-qualified token (key of `resolved.links`).
+    expanded: String,
+    /// URL actually crawled: `unwound_url`/`expanded_url` from X API v2 when
+    /// available (skipping `t.co` redirects), else `expanded`.
+    target: String,
+}
+
+fn select_link_urls<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    resolved: &Resolved,
+    api_links: Option<&BTreeMap<String, post::ApiLinkInfo>>,
+) -> Vec<SelectedLink>
 where
     F: Fetch,
     L: Lookup,
     C: Cache,
     K: Clock,
 {
-    let text = resolved.post.text.clone();
-    // A page's payload comes with X's own entity list (`post.links`); a token the
-    // payload did not list is one the server appended (a media or quote `t.co`),
-    // which the cell never draws as a link.
-    let from_page = resolved.source.id.is_some();
-    // `written` is the token the text contains — that is the key `rules` looks
-    // up; `expanded` is the same URL with a scheme, which is what a fetch needs
-    // (a pasted `example.com/a` has no scheme in the text).
-    let mut urls: Vec<(String, String)> = Vec::new();
-    // `--offline` and `--no-links` set the limit to zero: nothing is selected,
-    // so nothing reaches the network. The check below runs after a URL is
-    // already in, so on its own it let one link per post through.
     if ctx.opts.max_links == 0 {
-        return;
+        return Vec::new();
     }
-    for entity in xeet_text::parse(&text).entities {
+    let from_api = resolved.source.id.is_some();
+    let mut urls: Vec<SelectedLink> = Vec::new();
+    for entity in xeet_text::parse(&resolved.post.text).entities {
         if let xeet_text::EntityKind::Url { expanded, .. } = &entity.kind {
-            if from_page && !resolved.post.links.contains_key(&entity.text) {
+            if from_api && !resolved.post.links.contains_key(&entity.text) {
                 continue;
             }
-            // A URL X attaches as media ("Post video"/"Post photo", a direct
-            // `twimg` URL) is not a link: no card is crawled and nothing is
-            // fetched for it here — `attach::attach_from_text` owns it.
             if attach::is_media_url(expanded) {
                 continue;
             }
-            // A link written as an X post still gets a `LinkMeta` (its display
-            // form, no card — X's own rule) so `rules` has the entry it looks up.
-            if plausible_link(expanded) && !urls.iter().any(|(written, _)| *written == entity.text)
-            {
-                urls.push((entity.text.clone(), expanded.clone()));
+            let target = api_links
+                .and_then(|map| map.get(&entity.text))
+                .map(|info| info.target_url.clone())
+                .unwrap_or_else(|| expanded.clone());
+            if attach::is_media_url(&target) {
+                continue;
+            }
+            if plausible_link(&target) && !urls.iter().any(|item| item.written == entity.text) {
+                urls.push(SelectedLink {
+                    written: entity.text.clone(),
+                    expanded: expanded.clone(),
+                    target,
+                });
             }
             if urls.len() >= ctx.opts.max_links {
                 break;
             }
         }
     }
+    urls
+}
+
+async fn crawl_selected_links<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    urls: &[SelectedLink],
+) -> Vec<Result<ResolvedLink, Error>>
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
     if urls.is_empty() {
-        return;
+        return Vec::new();
     }
-    // Up to four pages at a time: the links in one post are independent, so
-    // their robots.txt reads, redirect chains and card images go out together
-    // instead of one after another.
     let mut results: Vec<Result<ResolvedLink, Error>> = Vec::with_capacity(urls.len());
     for chunk in urls.chunks(LINK_CONCURRENCY) {
         let fetches: Vec<BoxedLink<'_>> = chunk
             .iter()
-            .map(|(_, expanded)| {
-                let fetches: BoxedLink<'_> = Box::pin(run_link(ctx, expanded));
-                fetches
+            .map(|item| {
+                let fut: BoxedLink<'_> = Box::pin(run_link(ctx, &item.target));
+                fut
             })
             .collect();
         results.extend(join_all(fetches).await);
     }
-    // Applied in the text's order, so `post.links`, `links` and the warnings
-    // read exactly as the serial crawl wrote them.
-    for ((written, expanded), result) in urls.into_iter().zip(results) {
+    results
+}
+
+fn apply_link_results<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    resolved: &mut Resolved,
+    urls: Vec<SelectedLink>,
+    results: Vec<Result<ResolvedLink, Error>>,
+) where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    for (item, result) in urls.into_iter().zip(results) {
         match result {
             Ok(link) => {
-                // A payload's own display form always wins: a bit.ly link still
-                // reads `bit.ly/4esrsTj` while the card comes from the article
-                // (docs/LINK-CARDS.md §Display).
                 let existing_display = resolved
                     .post
                     .links
-                    .get(&written)
+                    .get(&item.written)
                     .and_then(|meta| meta.display.clone());
                 let mut meta = link.meta.clone();
                 if let Some(display) = existing_display {
@@ -1461,15 +1976,59 @@ where
                         img_meta.data = asset.data.clone();
                     }
                 }
-                resolved.post.links.insert(written, meta);
-                resolved.links.insert(expanded, link);
+                resolved.post.links.insert(item.written, meta);
+                resolved.links.insert(item.expanded, link);
             }
             Err(error) => {
                 resolved
                     .warnings
-                    .push(format!("link {written}: {}", error.message()));
+                    .push(format!("link {}: {}", item.written, error.message()));
             }
         }
+    }
+}
+
+/// Records metadata from X API v2's `entities.urls` without crawling when the
+/// post already carries media, a quote, or a poll (so no link card can render).
+fn populate_skipped_api_links(
+    resolved: &mut Resolved,
+    urls: Vec<SelectedLink>,
+    api_links: &BTreeMap<String, post::ApiLinkInfo>,
+) {
+    for item in urls {
+        let info = api_links.get(&item.written);
+        let parsed = Url::parse(&item.target);
+        let is_x = parsed.as_ref().is_some_and(|u| cards::is_x_host(&u.host));
+        let display = resolved
+            .post
+            .links
+            .get(&item.written)
+            .and_then(|m| m.display.clone())
+            .or_else(|| info.and_then(|i| i.display_url.clone()))
+            .or_else(|| Some(display_url(&item.target)));
+        let meta = LinkMeta {
+            domain: parsed.as_ref().map(|u| u.host.clone()),
+            display,
+            ..LinkMeta::default()
+        };
+        let note = if is_x {
+            "the link resolves to an X post; X shows no card for it".to_string()
+        } else {
+            "skipped card crawl because the post already has a winning attachment".to_string()
+        };
+        resolved.links.insert(
+            item.expanded,
+            ResolvedLink {
+                meta,
+                chain: Vec::new(),
+                final_url: item.target,
+                tags: BTreeMap::new(),
+                image_url: info.and_then(|i| i.image_url.clone()),
+                image: None,
+                notes: vec![note],
+                cached: false,
+            },
+        );
     }
 }
 
@@ -1777,109 +2336,55 @@ where
 {
     let origin = url.origin();
     // robots.txt is per origin and cannot change inside one resolve: a redirect
-    // chain, or four links on one host, read it once. (The disk cache below is
-    // the cross-resolve one; this is the per-resolve one.)
-    if let Some(robots) = ctx.robots.borrow().get(&origin).cloned() {
+    // chain or concurrent links on one host coalesce onto a single fetch.
+    loop {
+        if let Some(robots) = ctx.robots.borrow().get(&origin).cloned() {
+            return robots;
+        }
+        if ctx.robots_inflight.borrow().contains_key(&origin) {
+            wait_inflight(&ctx.robots_inflight, &origin).await;
+            continue;
+        }
+        ctx.robots_inflight
+            .borrow_mut()
+            .insert(origin.clone(), Vec::new());
+        let _guard = WakeOnDrop {
+            map: &ctx.robots_inflight,
+            key: Some(origin.clone()),
+        };
+        let key = format!("robots:{origin}");
+        let robots = if let Some(entry) = cache_get(ctx, &key, ctx.opts.cache_ttl_ms).await {
+            urlsafety::Robots::parse(&entry)
+        } else {
+            let robots_url = format!("{origin}/robots.txt");
+            let body = match fetch_bytes(
+                ctx,
+                &robots_url,
+                CRAWLER_USER_AGENT,
+                64 * 1024,
+                "text/plain,*/*",
+            )
+            .await
+            {
+                Ok(response) if (200..300).contains(&response.status) => response.text(),
+                Ok(response) if response.status == 401 || response.status == 403 => {
+                    // Google's spec: an unauthorised robots.txt means "stay out".
+                    "User-agent: *\nDisallow: /\n".to_string()
+                }
+                // Unreachable robots.txt means allow (Google's rule for 4xx).
+                _ => String::new(),
+            };
+            cache_set(ctx, &key, &body).await;
+            urlsafety::Robots::parse(&body)
+        };
+        ctx.robots.borrow_mut().insert(origin, robots.clone());
         return robots;
     }
-    let key = format!("robots:{origin}");
-    let robots = if let Some(entry) = cache_get(ctx, &key, ctx.opts.cache_ttl_ms).await {
-        urlsafety::Robots::parse(&entry)
-    } else {
-        let robots_url = format!("{origin}/robots.txt");
-        let body = match fetch_bytes(
-            ctx,
-            &robots_url,
-            CRAWLER_USER_AGENT,
-            64 * 1024,
-            "text/plain,*/*",
-        )
-        .await
-        {
-            Ok(response) if (200..300).contains(&response.status) => response.text(),
-            Ok(response) if response.status == 401 || response.status == 403 => {
-                // Google's spec: an unauthorised robots.txt means "stay out".
-                "User-agent: *\nDisallow: /\n".to_string()
-            }
-            // Unreachable robots.txt means allow (Google's rule for 4xx).
-            _ => String::new(),
-        };
-        cache_set(ctx, &key, &body).await;
-        urlsafety::Robots::parse(&body)
-    };
-    ctx.robots.borrow_mut().insert(origin, robots.clone());
-    robots
 }
 
 // ---------------------------------------------------------------------------
 // The fetch plumbing shared by pages and images
 // ---------------------------------------------------------------------------
-
-/// Fetches a page the way a browser would: follows 3xx and
-/// `<meta http-equiv=refresh>` up to `opts.hops`, with the address guard on
-/// every hop (the caller asked for a *page*, not for the crawler's card rules).
-async fn fetch_following<F, L, C, K>(
-    ctx: &Ctx<'_, F, L, C, K>,
-    url: &str,
-    user_agent: &str,
-    max_bytes: usize,
-    accept: &str,
-) -> Result<Response, Error>
-where
-    F: Fetch,
-    L: Lookup,
-    C: Cache,
-    K: Clock,
-{
-    let mut current =
-        Url::parse(url).ok_or_else(|| Error::Blocked(format!("{url} is not an http(s) URL")))?;
-    for hop in 0..=ctx.opts.hops {
-        let response = fetch_bytes(ctx, &current.href(), user_agent, max_bytes, accept).await?;
-        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            let Some(location) = response.header("location") else {
-                return Err(Error::Unresolved {
-                    code: "bad_redirect",
-                    message: format!(
-                        "{} answered {} with no Location",
-                        current.href(),
-                        response.status
-                    ),
-                });
-            };
-            let Some(next) = current.join(location) else {
-                return Err(Error::Unresolved {
-                    code: "bad_redirect",
-                    message: format!("{} redirects to {location:?}", current.href()),
-                });
-            };
-            if next.href() == current.href() {
-                return Err(Error::Unresolved {
-                    code: "redirect_loop",
-                    message: format!("{} redirects to itself", current.href()),
-                });
-            }
-            current = next;
-            if hop == ctx.opts.hops {
-                break;
-            }
-            continue;
-        }
-        if (200..300).contains(&response.status) {
-            let html = response.text();
-            if let Some(target) = cards::meta_refresh_target(&html, &current) {
-                if target.href() != current.href() && hop < ctx.opts.hops {
-                    current = target;
-                    continue;
-                }
-            }
-        }
-        return Ok(response);
-    }
-    Err(Error::Unresolved {
-        code: "too_many_redirects",
-        message: format!("{url} did not settle within {} redirects", ctx.opts.hops),
-    })
-}
 
 async fn fetch_bytes<F, L, C, K>(
     ctx: &Ctx<'_, F, L, C, K>,
@@ -1905,27 +2410,31 @@ where
             ("user-agent".to_string(), user_agent.to_string()),
             ("accept".to_string(), accept.to_string()),
             ("accept-language".to_string(), "en-US,en;q=0.9".to_string()),
-            ("connection".to_string(), "close".to_string()),
         ],
         redirect: Redirect::Manual,
         max_bytes,
         timeout,
         allow_private: ctx.allow_private(&parsed),
     };
-    // Connection-level failures are worth one retry (CDNs reset pooled sockets;
-    // docs/LINK-CARDS.md).
+    // Retry connection-level transport failures once (e.g. a CDN resetting a
+    // pooled keep-alive socket). Never retry timeouts or host refusals.
     let mut last_error = None;
-    for _attempt in 0..3 {
+    for attempt in 0..2 {
         match ctx.fetch.fetch(request.clone()).await {
             Ok(response) => return Ok(response),
             Err(FetchError::Timeout) => {
-                last_error = Some(Error::Unresolved {
+                return Err(Error::Unresolved {
                     code: "timeout",
                     message: format!("{} did not answer in time", parsed.href()),
-                })
+                });
             }
             Err(FetchError::Blocked(reason)) => return Err(Error::Blocked(reason)),
-            Err(FetchError::Transport(reason)) => last_error = Some(Error::Transport(reason)),
+            Err(FetchError::Transport(reason)) => {
+                last_error = Some(Error::Transport(reason));
+                if attempt == 1 {
+                    break;
+                }
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| Error::Transport("fetch failed".to_string())))
@@ -2084,21 +2593,58 @@ impl CachedLink {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedImage {
     content_type: String,
-    /// Base64, so one cache entry carries the bytes.
+    /// Base64, so one cache entry carries the bytes without re-encoding on hit.
     data: String,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
 }
 
-fn encode_cached_image(encoded: &str, content_type: &str) -> String {
+fn encode_cached_image(
+    encoded: &str,
+    content_type: &str,
+    bytes: usize,
+    width: u32,
+    height: u32,
+) -> String {
     serde_json::to_string(&CachedImage {
         content_type: content_type.to_string(),
         data: encoded.to_string(),
+        bytes,
+        width,
+        height,
     })
     .unwrap_or_default()
 }
 
-fn decode_cached_image(value: &str) -> Option<(Vec<u8>, String)> {
+fn decode_cached_image(value: &str) -> Option<MemoImage> {
     let cached: CachedImage = serde_json::from_str(value).ok()?;
-    Some((unb64(&cached.data)?, cached.content_type))
+    if cached.width > 0 && cached.height > 0 {
+        let bytes = if cached.bytes > 0 {
+            cached.bytes
+        } else {
+            let trimmed = cached.data.trim_end_matches('=');
+            trimmed.len() * 3 / 4
+        };
+        return Some(MemoImage::Ok {
+            data: cached.data,
+            bytes,
+            width: cached.width,
+            height: cached.height,
+        });
+    }
+    // Legacy cache entry without stored dimensions: decode once.
+    let raw = unb64(&cached.data)?;
+    let (width, height) = image::dimensions(&raw)?;
+    Some(MemoImage::Ok {
+        data: cached.data,
+        bytes: raw.len(),
+        width,
+        height,
+    })
 }
 
 /// X's display form: `xeet-text`'s rule, on the URL that was actually reached.
@@ -2106,31 +2652,43 @@ pub fn display_url(href: &str) -> String {
     xeet_text::display_url(href)
 }
 
-/// Standard base64, padded. Nine lines of arithmetic instead of a dependency.
+/// Standard base64, padded. Writes raw ASCII bytes in 3→4 blocks instead of
+/// pushing `char`s one at a time.
 pub fn b64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            TABLE[(n >> 18) as usize & 63],
+            TABLE[(n >> 12) as usize & 63],
+            TABLE[(n >> 6) as usize & 63],
+            TABLE[n as usize & 63],
+        ]);
     }
-    out
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.extend_from_slice(&[
+                TABLE[(n >> 18) as usize & 63],
+                TABLE[(n >> 12) as usize & 63],
+                b'=',
+                b'=',
+            ]);
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.extend_from_slice(&[
+                TABLE[(n >> 18) as usize & 63],
+                TABLE[(n >> 12) as usize & 63],
+                TABLE[(n >> 6) as usize & 63],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
 }
 
 /// Base64 decode, for the cache and for a test's own bytes.

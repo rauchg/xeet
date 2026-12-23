@@ -18,7 +18,9 @@ use crate::paint::fonts;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::MetadataProvider as _;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::PathBuilder;
 
@@ -79,9 +81,56 @@ fn subpixel(v: f32) -> u8 {
 }
 
 const CACHE_BYTES: usize = 12 << 20;
+const LOCAL_CACHE_MAX: usize = 4096;
+
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap = HashMap<Key, Arc<Bitmap>, BuildHasherDefault<KeyHasher>>;
+
+thread_local! {
+    /// Lock-free L1 cache per worker thread so parallel layout renders and WASM
+    /// skip the shared global `Mutex` on every glyph hit.
+    static LOCAL: RefCell<FastMap> = RefCell::new(HashMap::default());
+}
+
+fn local_put(key: Key, bmp: &Arc<Bitmap>) {
+    LOCAL.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= LOCAL_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(bmp));
+    });
+}
 
 struct Cache {
-    map: HashMap<Key, Arc<Bitmap>>,
+    map: FastMap,
     bytes: usize,
 }
 
@@ -89,7 +138,7 @@ fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(Cache {
-            map: HashMap::new(),
+            map: HashMap::default(),
             bytes: 0,
         })
     })
@@ -109,10 +158,16 @@ pub(crate) fn bitmap(face_id: u16, glyph: u32, size: f32, x: f32, y: f32) -> Opt
         fx: subpixel(x),
         fy: subpixel(y),
     };
+    if let Some(b) = LOCAL.with(|cell| cell.borrow().get(&key).cloned()) {
+        return Some(b);
+    }
     {
         let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = cache.map.get(&key) {
-            return Some(b.clone());
+            let hit = b.clone();
+            drop(cache);
+            local_put(key, &hit);
+            return Some(hit);
         }
     }
     let fonts = db();
@@ -125,13 +180,16 @@ pub(crate) fn bitmap(face_id: u16, glyph: u32, size: f32, x: f32, y: f32) -> Opt
         key.fx as f32 / SUBPIXEL,
         key.fy as f32 / SUBPIXEL,
     )?);
-    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.bytes + bmp.bytes() > CACHE_BYTES {
-        cache.map.clear();
-        cache.bytes = 0;
+    {
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.bytes + bmp.bytes() > CACHE_BYTES {
+            cache.map.clear();
+            cache.bytes = 0;
+        }
+        cache.bytes += bmp.bytes();
+        cache.map.insert(key, bmp.clone());
     }
-    cache.bytes += bmp.bytes();
-    cache.map.insert(key, bmp.clone());
+    local_put(key, &bmp);
     Some(bmp)
 }
 

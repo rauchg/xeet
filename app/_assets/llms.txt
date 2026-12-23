@@ -32,10 +32,10 @@ Rendering is a pure function from a `Post` (JSON) and `RenderOptions` (`surface`
   - `warnings: string[]`
 - `xeet.hasShowMore(post, options?)` → `boolean` (pass `{ expanded: true }` to `render()` to expand `"Show more"`)
 - `xeet.sheet({ post, widths?, themes?, dpr? })` → `Uint8Array` (single labeled PNG)
-- `xeet.resolve(input, options?, host?)` → `Promise<Resolved>`: `{ post: Post, links: Record<string, ResolvedLink>, media: Record<string, MediaAsset>, source: { url, id, appVersion, pinned }, warnings: string[] }`
+- `xeet.resolve(input, options?, host?)` → `Promise<Resolved>`: `{ post: Post, links: Record<string, ResolvedLink>, media: Record<string, MediaAsset>, source: { url, id, appVersion, pinned }, warnings: string[] }` (fetches `x.com` status URLs via official X API v2 `https://api.x.com/2/tweets` with `options.apiKey` bearer token)
 - `xeet.resolveLinks(url, options?, host?)` → `Promise<ResolvedLink>`: `{ meta: LinkMeta, chain: { url, status }[], finalUrl: string, tags: Record<string, string>, imageUrl: string | null, image?: MediaAsset, notes: string[], cached: boolean }`
 - Errors throw `XeetError` (`{ code: string, status: 400 | 413 | 500 | 503, fields: { path, message, suggestion? }[], notes: string[] }`) or `ResolveError` (`{ code, status, fields }`)
-- Rust: `xeet_core::render::render(&post, &options)` → `Result<(Vec<u8>, Report), Error>`; CLI (`npm i -g @xeet/cli`): `xeet render post.json -o post.png`, `xeet explain post.json` (stdout `Report` JSON), `xeet resolve <url> --media` (stdout `Resolved` JSON); exit codes `0 | 2 | 3 | 4 | 5`
+- Rust: `xeet_core::render::render(&post, &options)` → `Result<(Vec<u8>, Report), Error>`; CLI (`npm i -g @xeet/cli`): `xeet render post.json -o post.png`, `xeet explain post.json` (stdout `Report` JSON), `xeet resolve <url> --api-key "$X_API_KEY" --media` (stdout `Resolved` JSON; also reads `X_API_KEY` / `X_BEARER_TOKEN`); exit codes `0 | 2 | 3 | 4 | 5`
 
 ## Optional
 

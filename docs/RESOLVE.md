@@ -43,11 +43,13 @@ pub async fn resolve(
   `Options::refresh` ignores the cache).
 - **`Clock`** — optional wall clock, for TTLs and timestamps.
 
-`Options`: `media`, `width`, `dpr`, `surface`, `max_links` (4), `limits`
-(`xeet-core`'s `Limits::standard()`), `now`, `now_ms`, `timeout_ms` (5 s per
-URL), `hops` (10), `html_bytes` (1 MB), `image_bytes` (5 MB), cache TTLs, and
-`allow_hosts` (a test seam, the same one the JS resolver has; no shipped wrapper
-sets it).
+`Options`: `api_key` (official X API v2 bearer token, required when resolving
+`x.com` status URLs, trailing quotes, or `/status/<id>/video|photo/<N>`
+attachments; redacted in `Debug` and skipped during `Serialize`), `media`,
+`width`, `dpr`, `surface`, `max_links` (4), `limits` (`xeet-core`'s
+`Limits::standard()`), `now`, `now_ms`, `timeout_ms` (5 s per URL), `hops` (10),
+`html_bytes` (1 MB), `image_bytes` (5 MB), cache TTLs, and `allow_hosts` (a test
+seam; no shipped wrapper sets it).
 
 `Resolved`: `post`, `links` (each with `meta`, `chain`, `final_url`, `tags`,
 `image_url`, `notes`, `cached`), `media` (each with `variant`, `bytes`, `width`,
@@ -83,7 +85,7 @@ the reference:
 | --- | --- |
 | `Twitterbot/1.0`, ≤10 hops, `<meta refresh>`, robots.txt (Twitterbot group, longest match), `twitter:*` → `og:*`, OG-only → `summary`, an X self-link has no card, 70/200/420-char limits, 144×144 and 5 MB image rules, the display form | `docs/LINK-CARDS.md` |
 | Variant table (`small` 680 / `medium` 1200 / `large` 2048) by slot × dpr, avatars `_normal`/`_x96`/`_reasonably_small`, video/GIF posters as `Media::data`, never the original | `docs/MEDIA.md` |
-| A post page's embedded payloads are the source (no API, no session); `longPostBody`, `appVersion`, `reposts = retweets + quotes`, reply-ness, `Pin` | `docs/E2E.md`, `tools/ship/corpus-post.mjs` |
+| Official X API v2 (`GET https://api.x.com/2/tweets/{id}` and batched `GET /2/tweets?ids=…`) with `Authorization: Bearer <api_key>`; `note_tweet`, `display_text_range`, `reposts = retweets + quotes`, `media_source_tweet_id`, `affiliation`, polls, reply-ness, and `pinned_tweet_id` | `crates/xeet-resolve/src/post.rs` |
 
 Two rules the library adds, with the evidence that motivated them:
 
@@ -154,7 +156,10 @@ Two rules the library adds, with the evidence that motivated them:
   address too, re-resolved on every hop.
 - 5 s per URL, 10 hops, 1 MB of HTML, 5 MB per image, content-type checked
   before parsing, robots.txt honoured per origin.
-- No cookies, no credentials, no request bodies, `connection: close`.
+- No cookies and no request bodies; `Authorization: Bearer` is sent strictly to
+  `https://api.x.com` and never forwarded across redirects.
+- HTTP keep-alive connections are reused across concurrent requests; duplicate
+  in-flight image and `robots.txt` fetches coalesce within a single `resolve`.
 - A redirect to another host is checked before it is followed, so a DNS-rebinding
   answer or a redirect to `127.0.0.1` cannot get through. (DNS pinning between
   the check and the connect is **not** closed: the host's `fetch` resolves again.
@@ -166,14 +171,18 @@ Two rules the library adds, with the evidence that motivated them:
 
 ```console
 $ xeet resolve "daemons: https://t.co/jO01BMGwXr" --media --compact
-$ xeet resolve https://x.com/NASA/status/2119833829389041896 --media --width 390 --dpr 2
+$ X_API_KEY="$TOKEN" xeet resolve https://x.com/NASA/status/2119833829389041896 --media --width 390 --dpr 2
+$ xeet resolve https://x.com/NASA/status/2119833829389041896 --api-key "$TOKEN" --media
 $ xeet resolve post.json --no-links        # fill in cards only, no network
 ```
 
-`crates/xeet-resolve-net` provides the default `Fetch` (`ureq`, blocking, rustls
-with bundled roots — no runtime, no OpenSSL), `Lookup` (the system resolver) and
-`Clock`, plus a `DirCache` and a `block_on` driver. `ureq` is used with
-`redirects(0)`: the library follows the chain, and each hop is checked.
+`crates/xeet-resolve-net` provides the default `Fetch` (pooled keep-alive
+`ureq`, rustls with bundled roots — no tokio, no OpenSSL — dispatched
+concurrently across a bounded lazy worker pool of up to 32 threads), `Lookup`
+(the system resolver, with thread-safe private-address rejection when
+`allow_private` is `false`), `Clock`, `DirCache`, and a `Condvar`-parked
+`block_on` driver. `ureq` is used with `redirects(0)`: the library follows the
+chain, and each hop is checked.
 
 ### WASM + JS: `packages/xeet`
 

@@ -14,7 +14,6 @@
 // end up as `post.media` with `Media::source_author` set when the original author
 // is not the post's own.
 
-use serde_json::Value;
 use xeet_core::model::{Media, MediaKind};
 
 use super::*;
@@ -105,51 +104,6 @@ fn parse_size(segment: &str) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-/// The media item of a fetched post, converted the way the model wants it.
-///
-/// `index` is 0-based; an out-of-range index falls back to the first item, which
-/// is what X does when a share link's number no longer matches the post.
-pub(crate) fn media_from_payload(tweet: &Value, index: usize) -> Option<(Media, Value)> {
-    let entries = tweet.get("media_entities2")?.as_array()?;
-    let entry = entries.get(index).or_else(|| entries.first())?;
-    let width = entry
-        .pointer("/original_info/width")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let height = entry
-        .pointer("/original_info/height")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let kind = match entry.get("type").and_then(Value::as_str) {
-        Some("video") => MediaKind::Video,
-        Some("animated_gif") => MediaKind::Gif,
-        _ => MediaKind::Image,
-    };
-    let mut media = Media {
-        kind,
-        width,
-        height,
-        ..Media::default()
-    };
-    if let Some(alt) = entry.get("ext_alt_text").and_then(Value::as_str) {
-        if !alt.is_empty() {
-            media.alt = Some(post::well_formed(alt));
-        }
-    }
-    if let Some(millis) = entry
-        .pointer("/video_info/duration_millis")
-        .and_then(Value::as_f64)
-    {
-        if millis > 0.0 {
-            media.duration = Some((millis / 1000.0) as f32);
-        }
-    }
-    Some((media, entry.clone()))
-}
-
 /// `https://video.twimg.com/…` and everything else X would not card.
 pub(crate) fn is_media_url(href: &str) -> bool {
     attachment_of(href).is_some()
@@ -176,7 +130,7 @@ pub(crate) fn poster_for_video(urls: &[(String, String)], video_index: usize) ->
 // ---------------------------------------------------------------------------
 
 /// One item on its way to `post.media`.
-struct Planned {
+pub(crate) struct Planned {
     /// The URL as written in the draft (the key of its `post.links` entry).
     written: String,
     /// What will be fetched for the bytes, if anything.
@@ -190,27 +144,30 @@ struct Planned {
     note: &'static str,
 }
 
-/// "Post video", "Post photo", or a direct `twimg` URL in a draft.
-///
-/// Runs after the post's own payload is known (a draft has none) and before the
-/// quote rule, and only when the draft has no media or poll of its own — X never
-/// mixes an embedded item with an upload.
-pub(crate) async fn attach_from_text<F, L, C, K>(ctx: &Ctx<'_, F, L, C, K>, resolved: &mut Resolved)
-where
-    F: Fetch,
-    L: Lookup,
-    C: Cache,
-    K: Clock,
-{
-    if !resolved.post.media.is_empty() || resolved.post.poll.is_some() {
-        return;
-    }
-    let urls = text_urls(&resolved.post.text);
+/// `/status/<id>/video/<N>` or direct `twimg` URLs parsed from draft text,
+/// before any network call runs.
+pub(crate) enum TextAttach {
+    /// No media URL in the text.
+    None,
+    /// `/status/<id>/video|photo/<N>`: fetch that post via the X API and take
+    /// media item `index`.
+    StatusMedia {
+        written: String,
+        id: String,
+        index: usize,
+    },
+    /// Direct `video.twimg.com` / `pbs.twimg.com` URLs.
+    Direct(Vec<Planned>),
+}
+
+/// Inspects `text` without touching the network so the caller can decide
+/// whether to resolve media attachments or a trailing quote in parallel with
+/// link crawls.
+pub(crate) fn plan_from_text(text: &str, max_media: usize) -> TextAttach {
+    let urls = text_urls(text);
     if urls.is_empty() {
-        return;
+        return TextAttach::None;
     }
-    // A status URL that names a media item wins: that is X's own "Post video" /
-    // "Post photo", and the post it points at is the only way to the item.
     let status = urls
         .iter()
         .find_map(|(written, expanded)| match attachment_of(expanded) {
@@ -218,15 +175,12 @@ where
             _ => None,
         });
     if let Some((written, id, index)) = status {
-        attach_status_media(ctx, resolved, &written, &id, index).await;
-        return;
+        return TextAttach::StatusMedia { written, id, index };
     }
-    // Otherwise, direct `twimg` URLs: a video file (never downloaded), a video or
-    // GIF thumbnail, and up to `max_media` photos.
     let mut planned: Vec<Planned> = Vec::new();
     let mut used: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     for (index, (written, expanded)) in urls.iter().enumerate() {
-        if used.contains(&index) || planned.len() >= ctx.opts.limits.max_media {
+        if used.contains(&index) || planned.len() >= max_media {
             continue;
         }
         let Some(attachment) = attachment_of(expanded) else {
@@ -235,8 +189,6 @@ where
         match attachment {
             Attachment::StatusMedia { .. } => {}
             Attachment::VideoFile { width, height } => {
-                // X puts the poster next to the file; take it as this item's
-                // bytes instead of drawing the same picture twice.
                 let poster = poster_for_video(&urls, index).map(|poster| {
                     used.insert(poster);
                     urls[poster].1.clone()
@@ -270,31 +222,78 @@ where
             }
         }
     }
-    // Every item is pushed first (the grid's width — and so the variant — is
-    // the count the post draws), then all their bytes are fetched in one wave
-    // and applied in the draft's order.
-    let (content_width, dpr) = slot_scale(&ctx.opts);
-    let mut items: Vec<AttachItem> = Vec::with_capacity(planned.len());
-    for plan in planned {
-        let (width, height) = plan.size.unwrap_or((0, 0));
-        let entry = Media {
-            kind: plan.kind,
-            width,
-            height,
-            ..Media::default()
-        };
-        push_item(
-            resolved,
-            plan,
-            entry,
-            None,
-            None,
-            content_width,
-            dpr,
-            &mut items,
-        );
+    if planned.is_empty() {
+        TextAttach::None
+    } else {
+        TextAttach::Direct(planned)
     }
-    attach_items(ctx, resolved, items).await;
+}
+
+/// Output of resolving a [`TextAttach`], ready to be merged into [`Resolved`].
+#[derive(Default)]
+pub(crate) struct AttachedOutcome {
+    pub media: Vec<Media>,
+    pub assets: BTreeMap<String, MediaAsset>,
+    pub post_links: BTreeMap<String, xeet_core::model::LinkMeta>,
+    pub resolved_links: BTreeMap<String, ResolvedLink>,
+    pub warnings: Vec<String>,
+}
+
+impl AttachedOutcome {
+    pub(crate) fn apply(self, resolved: &mut Resolved) {
+        resolved.post.media.extend(self.media);
+        resolved.media.extend(self.assets);
+        resolved.post.links.extend(self.post_links);
+        resolved.links.extend(self.resolved_links);
+        resolved.warnings.extend(self.warnings);
+    }
+}
+
+/// Resolves a planned [`TextAttach`] independently of [`Resolved`] so it can
+/// execute concurrently with `crawl_links`.
+pub(crate) async fn resolve_plan<F, L, C, K>(
+    ctx: &Ctx<'_, F, L, C, K>,
+    plan: TextAttach,
+    own_handle: &str,
+) -> AttachedOutcome
+where
+    F: Fetch,
+    L: Lookup,
+    C: Cache,
+    K: Clock,
+{
+    match plan {
+        TextAttach::None => AttachedOutcome::default(),
+        TextAttach::StatusMedia { written, id, index } => {
+            resolve_status_media(ctx, &written, &id, index, own_handle).await
+        }
+        TextAttach::Direct(planned) => {
+            let (content_width, dpr) = slot_scale(&ctx.opts);
+            let mut outcome = AttachedOutcome::default();
+            let mut items: Vec<AttachItem> = Vec::with_capacity(planned.len());
+            for item_plan in planned {
+                let (width, height) = item_plan.size.unwrap_or((0, 0));
+                let entry = Media {
+                    kind: item_plan.kind,
+                    width,
+                    height,
+                    ..Media::default()
+                };
+                push_item(
+                    &mut outcome,
+                    item_plan,
+                    entry,
+                    None,
+                    None,
+                    content_width,
+                    dpr,
+                    &mut items,
+                );
+            }
+            attach_items(ctx, &mut outcome, items).await;
+            outcome
+        }
+    }
 }
 
 /// The draft's URL entities, as `(written, with a scheme)`.
@@ -310,80 +309,85 @@ fn text_urls(text: &str) -> Vec<(String, String)> {
 }
 
 /// `/status/<id>/video/<N>`: the media item, credited to the post it came from.
-async fn attach_status_media<F, L, C, K>(
+async fn resolve_status_media<F, L, C, K>(
     ctx: &Ctx<'_, F, L, C, K>,
-    resolved: &mut Resolved,
     written: &str,
     id: &str,
     index: usize,
-) where
+    own_handle: &str,
+) -> AttachedOutcome
+where
     F: Fetch,
     L: Lookup,
     C: Cache,
     K: Clock,
 {
-    // The item's own post: its payload has the dimensions, the duration, the alt
-    // text and the author to credit. One quote level is enough (we only read
-    // media), so the budget is 1.
-    let handle = crate::post::status_handle(written);
-    let page = match post_from_page(ctx, id, handle.as_deref(), 1).await {
-        Ok(page) => page,
+    let mut outcome = AttachedOutcome::default();
+    let token = match x_api_token(ctx) {
+        Ok(token) => token,
         Err(error) => {
-            resolved.warnings.push(format!(
+            outcome.warnings.push(format!(
                 "the post behind {written} could not be resolved: {}",
                 error.message()
             ));
-            return;
+            return outcome;
         }
     };
-    let Some((media, entry)) = media_from_payload(&page.tweet, index) else {
-        resolved.warnings.push(format!(
+    let mut store = match fetch_tweet(ctx, id, &token).await {
+        Ok((_, store)) => store,
+        Err(error) => {
+            outcome.warnings.push(format!(
+                "the post behind {written} could not be resolved: {}",
+                error.message()
+            ));
+            return outcome;
+        }
+    };
+    // If `media_source_tweet_id` points at a source tweet whose author was not
+    // in the initial expansion, fetch it so the original author is credited.
+    let now = ctx.now_iso();
+    if let Some(built) = post::build_post(&store, id, now.as_deref(), ctx.now_ms(), 0) {
+        if !built.missing_tweet_ids.is_empty() {
+            let refs: Vec<&str> = built.missing_tweet_ids.iter().map(String::as_str).collect();
+            if let Ok(extra) = fetch_tweets_batch(ctx, &refs, &token).await {
+                for tweet in extra.data {
+                    store.insert_tweet(tweet);
+                }
+                if let Some(includes) = extra.includes {
+                    store.merge_includes(includes);
+                }
+            }
+        }
+    }
+    let Some(post::ApiMediaAttach {
+        mut media,
+        base_url,
+        source_avatar_url,
+    }) = post::media_item_from_api(&store, id, index, own_handle)
+    else {
+        outcome.warnings.push(format!(
             "{written}: that post has no media at position {}",
             index + 1
         ));
-        return;
+        return outcome;
     };
-    // The author to credit: the media's own `source_user_results` when the item
-    // was itself embedded, else the post's author. Never our own author.
-    let source_user = entry
-        .pointer("/source_user_results/result")
-        .or_else(|| page.tweet.pointer("/core/user_results/result"));
-    let mut media = media;
-    let mut avatar_url = None;
-    if let Some(user) = source_user {
-        let author = post::author_from_user(user);
-        let own = resolved.post.author.handle.trim();
-        if !author.handle.is_empty() && (own.is_empty() || !author.handle.eq_ignore_ascii_case(own))
-        {
-            avatar_url = user
-                .pointer("/avatar/image_url")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            media.source_author = Some(author);
-        }
-    }
     let plan = Planned {
         written: written.to_string(),
-        media_href: entry
-            .get("media_url_https")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        media_href: base_url,
         poster_href: None,
         kind: media.kind,
         size: Some((media.width, media.height)),
         source_author: media
             .source_author
             .clone()
-            .map(|author| (author, avatar_url)),
+            .map(|author| (author, source_avatar_url)),
         note: "post media attached from its post",
     };
-    // This item already has the payload's duration and alt text: `push_item`
-    // keeps them, and the fetch only fills `Media::data`.
     let durations = (media.duration, media.alt.take());
     let (content_width, dpr) = slot_scale(&ctx.opts);
     let mut items = Vec::with_capacity(1);
     push_item(
-        resolved,
+        &mut outcome,
         plan,
         media,
         durations.0,
@@ -392,7 +396,8 @@ async fn attach_status_media<F, L, C, K>(
         dpr,
         &mut items,
     );
-    attach_items(ctx, resolved, items).await;
+    attach_items(ctx, &mut outcome, items).await;
+    outcome
 }
 
 /// The slot geometry the caller asked for: `(content width, dpr)`.
@@ -436,7 +441,7 @@ struct AttachJob {
 /// computed it after each push.
 #[allow(clippy::too_many_arguments)]
 fn push_item(
-    resolved: &mut Resolved,
+    outcome: &mut AttachedOutcome,
     plan: Planned,
     entry: Media,
     duration: Option<f32>,
@@ -445,9 +450,9 @@ fn push_item(
     dpr: f32,
     items: &mut Vec<AttachItem>,
 ) {
-    let slot = resolved.post.media.len();
-    resolved.post.media.push(entry);
-    let count = resolved.post.media.len().max(1);
+    let slot = outcome.media.len();
+    outcome.media.push(entry);
+    let count = outcome.media.len().max(1);
     let variant = media::variant_for(media::slot_width(count, content_width, Layout::Grid), dpr);
     let mut jobs = Vec::new();
     // The poster, else the item's own URL. A URL the CDN cannot name stops here,
@@ -497,7 +502,7 @@ fn push_item(
 /// `source.media` keys and the warnings identical to the one-at-a-time path.
 async fn attach_items<F, L, C, K>(
     ctx: &Ctx<'_, F, L, C, K>,
-    resolved: &mut Resolved,
+    outcome: &mut AttachedOutcome,
     items: Vec<AttachItem>,
 ) where
     F: Fetch,
@@ -543,7 +548,7 @@ async fn attach_items<F, L, C, K>(
             let Some(asset) = asset else {
                 continue;
             };
-            if let Some(entry) = resolved.post.media.get_mut(item.slot) {
+            if let Some(entry) = outcome.media.get_mut(item.slot) {
                 if job.avatar {
                     if let Some(author) = entry.source_author.as_mut() {
                         author.avatar = asset.data.clone();
@@ -566,28 +571,28 @@ async fn attach_items<F, L, C, K>(
             if ctx.opts.media {
                 // Keyed by the variant URL, as before, even when the bytes came
                 // from the original.
-                resolved.media.insert(job.url.clone(), asset);
+                outcome.assets.insert(job.url.clone(), asset);
             }
         }
-        resolved.warnings.append(&mut warnings);
-        note_link(resolved, &item.plan);
+        outcome.warnings.append(&mut warnings);
+        note_link(outcome, &item.plan);
     }
 }
 
 /// `post.links[url]` with no card: the URL is an attachment, not a link.
-fn note_link(resolved: &mut Resolved, plan: &Planned) {
+fn note_link(outcome: &mut AttachedOutcome, plan: &Planned) {
     let display = display_url(&plan.written);
-    resolved.post.links.insert(
-        plan.written.clone(),
-        xeet_core::model::LinkMeta {
-            display: Some(display),
-            ..Default::default()
-        },
-    );
-    resolved.links.insert(
+    let meta = xeet_core::model::LinkMeta {
+        display: Some(display),
+        ..Default::default()
+    };
+    outcome
+        .post_links
+        .insert(plan.written.clone(), meta.clone());
+    outcome.resolved_links.insert(
         plan.written.clone(),
         ResolvedLink {
-            meta: resolved.post.links[&plan.written].clone(),
+            meta,
             chain: Vec::new(),
             final_url: plan.written.clone(),
             tags: Default::default(),

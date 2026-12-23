@@ -22,6 +22,7 @@ import {
   XeetError,
   createFontPacks,
   sha256Hex,
+  stripPostBytes,
   unframe,
 } from "./wasm-abi.js";
 
@@ -72,14 +73,19 @@ function describe(error) {
   };
 }
 
-/** Imports the glue and instantiates the module, reporting the download. */
+/** Imports the glue, fetches the wasm bytes, and warms the font manifest in parallel. */
 async function boot({ glueUrl, wasmUrl, wasmBytes, packsUrl }) {
   packsBase = packsUrl;
-  const mod = await import(/* webpackIgnore: true */ glueUrl);
+  self.postMessage({ type: "stage", stage: "wasm-download", loadedBytes: 0, totalBytes: wasmBytes || 0, fraction: 0 });
+  // Kick off the glue import, the .wasm download, and the tiny packs.json
+  // manifest together so cold boot pays one round trip instead of three.
+  if (packsUrl) prefetchManifest(packsUrl);
+  const [mod, fetched] = await Promise.all([
+    import(/* webpackIgnore: true */ glueUrl),
+    fetchWithProgress(wasmUrl, wasmBytes),
+  ]);
   let sizes = { encodedBytes: 0, decodedBytes: wasmBytes || 0 };
   if (typeof mod.default === "function") {
-    self.postMessage({ type: "stage", stage: "wasm-download", loadedBytes: 0, totalBytes: wasmBytes || 0, fraction: 0 });
-    const fetched = await fetchWithProgress(wasmUrl, wasmBytes);
     sizes = fetched.sizes;
     // The original response, not its bytes: the browser compiles while the
     // rest is still arriving and keeps the compiled module for the next visit.
@@ -89,6 +95,27 @@ async function boot({ glueUrl, wasmUrl, wasmBytes, packsUrl }) {
   const upstream = typeof mod.upstream_version === "function" ? mod.upstream_version() : "";
   self.postMessage({ type: "ready", upstream, ...sizes });
   return mod;
+}
+
+let manifestPromise = null;
+function prefetchManifest(base) {
+  if (!manifestPromise) {
+    manifestPromise = fetch(`${base}/packs.json`)
+      .then((res) => {
+        if (!res.ok) {
+          throw new XeetError({
+            code: "fonts_failed",
+            message: `xeet: ${base}/packs.json returned ${res.status}`,
+          });
+        }
+        return res.json();
+      })
+      .catch((error) => {
+        manifestPromise = null;
+        throw error;
+      });
+  }
+  return manifestPromise;
 }
 
 /**
@@ -146,14 +173,7 @@ function getFontPacks(mod) {
   }
   if (!fontPacks) {
     fontPacks = (async () => {
-      const res = await fetch(`${packsBase}/packs.json`);
-      if (!res.ok) {
-        throw new XeetError({
-          code: "fonts_failed",
-          message: `xeet: ${packsBase}/packs.json returned ${res.status}`,
-        });
-      }
-      const manifest = await res.json();
+      const manifest = await prefetchManifest(packsBase);
       return createFontPacks({
         manifest,
         read: async (name) => {
@@ -259,11 +279,14 @@ function preloadFonts(mod) {
 async function handleSuite({ id, post, mode, baseLayouts, dpr, autoExpand = true, fontScale = 1 }) {
   const mod = ready ?? (booting ? await booting : null);
   if (!mod) throw new XeetError({ code: "worker_not_ready", message: "xeet: the renderer is still loading" });
+  // Neither `missing_packs` nor `hasShowMore` (`explain`) reads image pixels;
+  // stripping base64 avoids serializing and copying megabytes into WASM 3×.
+  const light = stripPostBytes(post);
   // `layoutsFor` asks `hasShowMore`, which shapes the post, so the packs must
   // be registered before it runs, not just before the paint.
-  await ensureFonts(mod, { post });
+  await ensureFonts(mod, { post: light });
   self.postMessage({ type: "stage", stage: "paint", count: (baseLayouts ?? []).length || 4 });
-  const plan = layoutsFor(mod, post, baseLayouts ?? [], autoExpand, fontScale);
+  const plan = layoutsFor(mod, light, baseLayouts ?? [], autoExpand, fontScale);
   const options = plan.layouts.map((layout) => {
     const scale = layout.fontScale ?? fontScale ?? 1;
     return {

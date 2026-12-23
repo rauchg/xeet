@@ -16,6 +16,8 @@ unicode-bidi = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.18"
+crc32fast = "1"
+simd-adler32 = "0.3"
 zune-jpeg = { version = "0.5.16-rc3", default-features = false, features = ["std"] }
 # Native lazy font packs verify the SHA-256 the build wrote into packs.json.
 # Pure Rust, so the wasm build compiles it too (the dead branch is dropped).

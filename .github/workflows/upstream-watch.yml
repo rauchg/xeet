@@ -37,6 +37,8 @@ jobs:
 
       - name: Probe live x.com stylesheet and SSR layout invariants
         id: canary
+        env:
+          X_API_KEY: ${{ secrets.X_API_KEY }}
         run: |
           set +e
           node tools/ship/upstream-canary.mjs --report canary-report.md

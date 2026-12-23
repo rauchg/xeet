@@ -148,7 +148,9 @@ function wireOptions(options = {}, host) {
     options.links === false ? 0 : (options.maxLinks ?? (options.max_links ?? RESOLVE_DEFAULTS.maxLinks));
   const hostNowMs = typeof host?.now === "function" ? Number(host.now()) : NaN;
   const nowMs = Number.isFinite(hostNowMs) && hostNowMs > 0 ? hostNowMs : Date.now();
+  const apiKey = typeof options.apiKey === "string" ? options.apiKey.trim() : "";
   return JSON.stringify({
+    ...(apiKey ? { apiKey } : {}),
     media: media !== false,
     width: options.width ?? RESOLVE_DEFAULTS.width,
     dpr: options.dpr ?? RESOLVE_DEFAULTS.dpr,

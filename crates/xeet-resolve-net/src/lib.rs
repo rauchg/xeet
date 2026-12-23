@@ -1,5 +1,5 @@
-//! The native default host for [`xeet_resolve`]: `ureq` for HTTP, the system
-//! resolver for DNS.
+//! The native default host for [`xeet_resolve`]: pooled `ureq` for HTTP, the
+//! system resolver for DNS, executed concurrently on a bounded worker pool.
 //!
 //! This is the only crate in the workspace that opens a socket for resolution.
 //! It is deliberately separate from `xeet-resolve` so that crate stays pure
@@ -28,28 +28,57 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xeet_resolve::fetch::{
     Cache, CacheEntry, Clock, Fetch, FetchError, Lookup, LookupError, Method, Request, Response,
 };
 
-/// The default host: one `ureq` agent (connection reuse is off anyway — the
-/// resolver sends `connection: close` — but the agent carries the TLS config).
+/// Upper bound on concurrent blocking I/O worker threads per [`Host`].
+/// Threads are spawned lazily on demand so a single-request resolve spawns one
+/// worker while a 20-image carousel + links + DNS lookups run all at once.
+const MAX_WORKERS: usize = 32;
+
+thread_local! {
+    /// Per-thread flag checked by [`Pinned::resolve`] while executing a
+    /// [`Host::fetch`]. When `true`, any private/reserved address is refused
+    /// even if another concurrent lookup recorded one for the same hostname.
+    static ENFORCE_PUBLIC: Cell<bool> = const { Cell::new(false) };
+}
+
+struct EnforceGuard(bool);
+impl EnforceGuard {
+    fn enter(enforce: bool) -> Self {
+        let prev = ENFORCE_PUBLIC.with(|cell| cell.replace(enforce));
+        Self(prev)
+    }
+}
+impl Drop for EnforceGuard {
+    fn drop(&mut self) {
+        ENFORCE_PUBLIC.with(|cell| cell.set(self.0));
+    }
+}
+
+/// The default native host: one pooled keep-alive `ureq` agent backed by a
+/// bounded, lazily grown worker pool so concurrent `fetch` and `lookup` futures
+/// from `xeet_resolve` execute in parallel instead of serially.
 ///
-/// The addresses [`Lookup::lookup`] returned for a host are the ones the agent
-/// connects to for that host: `lookup` records them and the agent's resolver
-/// reads them back, so the address the library validated as public is the
-/// address the socket opens to. Without that, a host whose DNS answers
-/// differently on the second query (rebinding) passed validation and then
-/// connected somewhere private.
+/// The addresses [`Lookup::lookup`] returned for a host are recorded so the
+/// agent connects to the validated IP (closing DNS rebinding), and [`Pinned`]
+/// also rejects private/reserved addresses whenever `Request::allow_private` is
+/// `false` so concurrent lookups can never race a private IP past the guard.
 pub struct Host {
     agent: ureq::Agent,
     pinned: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    pool: Arc<Pool>,
 }
 
 /// `ureq`'s resolver: the pinned addresses for a host the library has looked
@@ -70,21 +99,30 @@ impl ureq::Resolver for Pinned {
             ),
             None => (netloc, 443),
         };
-        // A poisoned lock means a thread panicked while holding it; the map is
-        // still the map, so read it rather than fall back to an unpinned lookup.
         let pinned = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&host.to_ascii_lowercase())
             .cloned();
-        if let Some(addresses) = pinned {
-            return Ok(addresses
+        let addrs: Vec<SocketAddr> = match pinned {
+            Some(addresses) => addresses
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
-                .collect());
+                .collect(),
+            None => netloc.to_socket_addrs()?.collect(),
+        };
+        if ENFORCE_PUBLIC.with(Cell::get) {
+            for addr in &addrs {
+                if xeet_resolve::urlsafety::is_private_address(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{host} resolves to private address {}", addr.ip()),
+                    ));
+                }
+            }
         }
-        Ok(netloc.to_socket_addrs()?.collect())
+        Ok(addrs)
     }
 }
 
@@ -101,92 +139,264 @@ impl Host {
             // The library owns the chain; see the module docs.
             .redirects(0)
             .resolver(Pinned(Arc::clone(&pinned)))
-            // A per-request timeout is set from the request's own budget; this
-            // is the backstop for a host that ignores it.
+            // Reuse pooled keep-alive TLS sockets across concurrent workers
+            // (e.g. 20 images on pbs.twimg.com and batched api.x.com calls).
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(MAX_WORKERS)
             .timeout(Duration::from_secs(30))
             .user_agent("xeet-resolve")
             .build();
-        Host { agent, pinned }
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| (n.get() * 4).clamp(16, MAX_WORKERS))
+            .unwrap_or(16);
+        Host {
+            agent,
+            pinned,
+            pool: Arc::new(Pool::new(max_workers)),
+        }
     }
 }
 
-impl Fetch for Host {
-    /// Blocking, and the returned future is already resolved. `ureq`'s error
-    /// type folds non-2xx statuses into `Err`, so those are lifted back out: the
-    /// library needs the 3xx response, not an error.
-    async fn fetch(&self, request: Request) -> Result<Response, FetchError> {
-        debug_assert_eq!(request.method, Method::Get);
-        let mut builder = self.agent.get(&request.url);
-        for (name, value) in &request.headers {
-            builder = builder.set(name, value);
-        }
-        let result = builder.timeout(request.timeout).call();
-        let response = match result {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_status, response)) => response,
-            Err(ureq::Error::Transport(transport)) => {
-                let message = transport.to_string();
-                return Err(if message.to_ascii_lowercase().contains("timed out") {
-                    FetchError::Timeout
-                } else {
-                    FetchError::Transport(message)
-                });
-            }
-        };
+type Job = Box<dyn FnOnce() + Send + 'static>;
 
-        let status = response.status();
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for name in response.headers_names() {
-            if let Some(value) = response.header(&name) {
-                headers.push((name.to_ascii_lowercase(), value.to_string()));
+struct PoolState {
+    queue: VecDeque<Job>,
+    workers: usize,
+    idle: usize,
+    closed: bool,
+}
+
+struct Pool {
+    max_workers: usize,
+    state: Mutex<PoolState>,
+    ready: Condvar,
+}
+
+impl Pool {
+    fn new(max_workers: usize) -> Self {
+        Pool {
+            max_workers: max_workers.max(1),
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                workers: 0,
+                idle: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, job: Job) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        state.queue.push_back(job);
+        if state.idle > 0 {
+            self.ready.notify_one();
+            return;
+        }
+        if state.workers < self.max_workers {
+            state.workers += 1;
+            let pool = Arc::clone(self);
+            drop(state);
+            if std::thread::Builder::new()
+                .name("xeet-net".into())
+                .spawn(move || pool.worker_loop())
+                .is_err()
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.workers = state.workers.saturating_sub(1);
+                if let Some(job) = state.queue.pop_front() {
+                    drop(state);
+                    job();
+                }
             }
         }
-        // Read at most `max_bytes`, plus one byte to notice that there was more.
-        let limit = request.max_bytes.max(1) as u64;
-        let mut body = Vec::new();
-        let mut reader = response.into_reader().take(limit + 1);
-        reader
-            .read_to_end(&mut body)
-            .map_err(|error| FetchError::Transport(error.to_string()))?;
-        let truncated = body.len() as u64 > limit;
-        if truncated {
-            body.truncate(limit as usize);
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.idle += 1;
+                while state.queue.is_empty() && !state.closed {
+                    let (next, wait) = self
+                        .ready
+                        .wait_timeout(state, Duration::from_secs(30))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                    if wait.timed_out() && state.queue.is_empty() {
+                        state.idle = state.idle.saturating_sub(1);
+                        state.workers = state.workers.saturating_sub(1);
+                        return;
+                    }
+                }
+                state.idle = state.idle.saturating_sub(1);
+                if state.closed {
+                    state.workers = state.workers.saturating_sub(1);
+                    return;
+                }
+                state.queue.pop_front()
+            };
+            if let Some(job) = job {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
         }
-        Ok(Response {
-            status,
-            headers,
-            body,
-            truncated,
-            final_url: None,
-        })
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.pool.ready.notify_all();
+    }
+}
+
+struct TaskSlot<T> {
+    result: Option<T>,
+    waker: Option<Waker>,
+}
+
+struct PoolFuture<T> {
+    slot: Arc<Mutex<TaskSlot<T>>>,
+}
+
+impl<T: Send + 'static> PoolFuture<T> {
+    fn submit<F>(pool: &Arc<Pool>, work: F) -> Self
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let slot = Arc::new(Mutex::new(TaskSlot {
+            result: None,
+            waker: None,
+        }));
+        let out = Arc::clone(&slot);
+        pool.spawn(Box::new(move || {
+            let value = work();
+            let waker = {
+                let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                guard.result = Some(value);
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }));
+        PoolFuture { slot }
+    }
+}
+
+impl<T> Future for PoolFuture<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = guard.result.take() {
+            Poll::Ready(value)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+fn execute_fetch(agent: &ureq::Agent, request: Request) -> Result<Response, FetchError> {
+    debug_assert_eq!(request.method, Method::Get);
+    let _guard = EnforceGuard::enter(!request.allow_private);
+    let mut builder = agent.get(&request.url);
+    for (name, value) in &request.headers {
+        builder = builder.set(name, value);
+    }
+    let result = builder.timeout(request.timeout).call();
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_status, response)) => response,
+        Err(ureq::Error::Transport(transport)) => {
+            let message = transport.to_string();
+            let lower = message.to_ascii_lowercase();
+            return Err(if lower.contains("timed out") {
+                FetchError::Timeout
+            } else if lower.contains("private address") {
+                FetchError::Blocked(message)
+            } else {
+                FetchError::Transport(message)
+            });
+        }
+    };
+
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for name in response.headers_names() {
+        if let Some(value) = response.header(&name) {
+            headers.push((name.to_ascii_lowercase(), value.to_string()));
+        }
+    }
+    let limit = request.max_bytes.max(1) as u64;
+    let initial = response
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|n| n.min(limit) as usize)
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial);
+    let mut reader = response.into_reader().take(limit + 1);
+    reader
+        .read_to_end(&mut body)
+        .map_err(|error| FetchError::Transport(error.to_string()))?;
+    let truncated = body.len() as u64 > limit;
+    if truncated {
+        body.truncate(limit as usize);
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+        truncated,
+        final_url: None,
+    })
+}
+
+impl Fetch for Host {
+    /// Dispatches the HTTP request onto the worker pool so concurrent futures
+    /// run in parallel. `ureq`'s non-2xx statuses are lifted back into
+    /// `Ok(Response)` so the library handles redirects and status codes itself.
+    fn fetch(&self, request: Request) -> impl Future<Output = Result<Response, FetchError>> {
+        let agent = self.agent.clone();
+        let pool = Arc::clone(&self.pool);
+        async move { PoolFuture::submit(&pool, move || execute_fetch(&agent, request)).await }
     }
 }
 
 impl Lookup for Host {
-    /// The system resolver (`getaddrinfo`), which is what a browser would use.
-    /// Blocking, like the fetch above, and for the same reason.
-    async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, LookupError> {
-        let addresses = (host, 443u16)
-            .to_socket_addrs()
-            .map_err(|_| LookupError::NoSuchHost(host.to_string()))?;
-        let mut out: Vec<IpAddr> = Vec::new();
-        for address in addresses {
-            if !out.contains(&address.ip()) {
-                out.push(address.ip());
-            }
+    /// Runs the system resolver (`getaddrinfo`) on the worker pool and records
+    /// the returned addresses for [`Pinned`].
+    fn lookup(&self, host: &str) -> impl Future<Output = Result<Vec<IpAddr>, LookupError>> {
+        let host = host.to_string();
+        let pinned = Arc::clone(&self.pinned);
+        let pool = Arc::clone(&self.pool);
+        async move {
+            PoolFuture::submit(&pool, move || {
+                let addresses = (host.as_str(), 443u16)
+                    .to_socket_addrs()
+                    .map_err(|_| LookupError::NoSuchHost(host.clone()))?;
+                let mut out: Vec<IpAddr> = Vec::new();
+                for address in addresses {
+                    if !out.contains(&address.ip()) {
+                        out.push(address.ip());
+                    }
+                }
+                if out.is_empty() {
+                    return Err(LookupError::NoSuchHost(host));
+                }
+                pinned
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(host.to_ascii_lowercase(), out.clone());
+                Ok(out)
+            })
+            .await
         }
-        if out.is_empty() {
-            return Err(LookupError::NoSuchHost(host.to_string()));
-        }
-        // What the library validates is what the agent will connect to. The pin
-        // is recorded before the library's address check runs; a host that fails
-        // it is never fetched, and with this blocking host the lookup and the
-        // fetch for one URL run in sequence, so the entry cannot be overtaken.
-        self.pinned
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(host.to_ascii_lowercase(), out.clone());
-        Ok(out)
     }
 }
 
@@ -324,34 +534,53 @@ pub fn sha256_hex(input: &[u8]) -> String {
 // A blocking driver
 // ---------------------------------------------------------------------------
 
-/// Drives a future that never yields on the calling thread.
-///
-/// Every `fetch` in this crate does its I/O inside the poll and returns a ready
-/// future, so `resolve` completes on the first poll. The loop is here so that a
-/// future which *does* yield (a test's, or a host built on another crate) is
-/// reported as a bug rather than hanging or being silently mis-driven.
-pub fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, BlockingHostError> {
-    use std::task::{Context, Poll, Wake, Waker};
-    struct Noop;
-    impl Wake for Noop {
-        fn wake(self: std::sync::Arc<Self>) {}
+/// Drives a future to completion, parking the calling thread on a [`Condvar`]
+/// while [`Host`]'s worker pool executes concurrent I/O.
+pub fn block_on<F: Future>(future: F) -> Result<F::Output, BlockingHostError> {
+    struct Signal {
+        notified: Mutex<bool>,
+        cond: Condvar,
     }
-    let waker = Waker::from(std::sync::Arc::new(Noop));
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut flag = self.notified.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            self.cond.notify_one();
+        }
+    }
+    let signal = Arc::new(Signal {
+        notified: Mutex::new(false),
+        cond: Condvar::new(),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
     let mut context = Context::from_waker(&waker);
     let mut future = Box::pin(future);
-    let started = Instant::now();
-    for _ in 0..100_000 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => return Ok(value),
             Poll::Pending => {
-                if started.elapsed() > Duration::from_secs(120) {
-                    return Err(BlockingHostError::Stuck);
+                let mut flag = signal.notified.lock().unwrap_or_else(|e| e.into_inner());
+                while !*flag {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(BlockingHostError::Stuck);
+                    };
+                    let (next, timeout) = signal
+                        .cond
+                        .wait_timeout(flag, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    flag = next;
+                    if timeout.timed_out() && !*flag {
+                        return Err(BlockingHostError::Stuck);
+                    }
                 }
-                std::thread::yield_now();
+                *flag = false;
             }
         }
     }
-    Err(BlockingHostError::Stuck)
 }
 
 #[derive(Debug)]
@@ -447,5 +676,115 @@ mod tests {
     fn a_ready_future_completes() {
         let value = block_on(async { 41 + 1 }).unwrap();
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn concurrent_fetches_run_in_parallel() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const N: usize = 6;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+
+        let accept_in_flight = Arc::clone(&in_flight);
+        let accept_max = Arc::clone(&max_in_flight);
+        let accept_barrier = Arc::clone(&barrier);
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..N {
+                if let Ok((mut socket, _)) = listener.accept() {
+                    let cur = Arc::clone(&accept_in_flight);
+                    let peak = Arc::clone(&accept_max);
+                    let bar = Arc::clone(&accept_barrier);
+                    handlers.push(std::thread::spawn(move || {
+                        let mut buf = [0u8; 512];
+                        let _ = socket.read(&mut buf);
+                        let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        // All N requests must arrive concurrently before any answers.
+                        bar.wait();
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                    }));
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let host = Host::new();
+        let results = block_on(async {
+            let mut futs: Vec<_> = (0..N)
+                .map(|i| {
+                    Box::pin(host.fetch(Request {
+                        url: format!("http://127.0.0.1:{port}/{i}"),
+                        method: Method::Get,
+                        headers: Vec::new(),
+                        redirect: xeet_resolve::Redirect::Manual,
+                        max_bytes: 1024,
+                        timeout: Duration::from_secs(5),
+                        allow_private: true,
+                    }))
+                })
+                .collect();
+            let mut out = vec![None; N];
+            std::future::poll_fn(|cx| {
+                let mut pending = false;
+                for (fut, slot) in futs.iter_mut().zip(out.iter_mut()) {
+                    if slot.is_none() {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(res) => *slot = Some(res),
+                            Poll::Pending => pending = true,
+                        }
+                    }
+                }
+                if pending {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(
+                        out.iter_mut()
+                            .map(|slot| slot.take().unwrap())
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            })
+            .await
+        })
+        .unwrap();
+        let _ = server.join();
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), N);
+        for res in results {
+            let resp = res.unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+    }
+
+    #[test]
+    fn fetch_rejects_private_pinned_ip_when_not_allowed() {
+        let host = Host::new();
+        host.pinned
+            .lock()
+            .unwrap()
+            .insert("rebind.test".into(), vec!["127.0.0.1".parse().unwrap()]);
+        let err = block_on(host.fetch(Request {
+            url: "http://rebind.test:80/".into(),
+            method: Method::Get,
+            headers: Vec::new(),
+            redirect: xeet_resolve::Redirect::Manual,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(2),
+            allow_private: false,
+        }))
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, FetchError::Blocked(_)), "got {err:?}");
     }
 }

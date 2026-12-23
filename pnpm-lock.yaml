@@ -191,7 +191,26 @@ importers:
 
   packages/xeet: {}
 
-  packages/xeet-cli: {}
+  packages/xeet-cli:
+    optionalDependencies:
+      '@xeet/cli-darwin-arm64':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@xeet/cli-darwin-x64':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@xeet/cli-linux-arm64':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@xeet/cli-linux-x64':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@xeet/cli-win32-arm64':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@xeet/cli-win32-x64':
+        specifier: 0.1.2
+        version: 0.1.2
 
 packages:
 
@@ -470,6 +489,44 @@ packages:
   '@vercel/oidc@4.0.8':
     resolution: {integrity: sha512-8wcmhuhrEsQlgTvPfRIeE4Y2geSaid0a1DP+um1PfNK4ETjqnfGTL5k5l7vS2T8A2gOx/MV7yNGxUJTs+0tqPQ==}
     engines: {node: '>= 20'}
+
+  '@xeet/cli-darwin-arm64@0.1.2':
+    resolution: {integrity: sha512-dYCG9XZkmESRbGIqnIcoA4jM6DvJpVRCebRgoSwd2EPoydmKePn3YNpidqChDGQc+joo6rYiDYIPAUFX1RJLxQ==}
+    cpu: [arm64]
+    os: [darwin]
+    hasBin: true
+
+  '@xeet/cli-darwin-x64@0.1.2':
+    resolution: {integrity: sha512-maXMqnuDszsldWD9B3TMZx461HZIh2hHAnGX0fK3WcW5rBNfPZF0u1sEL7TeJeyxmwGoOOXcitB04pTUpRXDEQ==}
+    cpu: [x64]
+    os: [darwin]
+    hasBin: true
+
+  '@xeet/cli-linux-arm64@0.1.2':
+    resolution: {integrity: sha512-D2H7+mooSYxxKCNOLXVsGzazPgZCQTP+cmhl2mUZGUhJbt8m5IN+kpgfnbZLIduYbJdl3+/nHq6jbuy7HdU6cQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+    hasBin: true
+
+  '@xeet/cli-linux-x64@0.1.2':
+    resolution: {integrity: sha512-ajyTponJW4EE2FKpq4YYSGIj1URYDbwgfDwuuO58mIoVWVbvBLjKlIWSuDBMBjbV0xU0Q9YRb4JpK3zJbdGCMg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+    hasBin: true
+
+  '@xeet/cli-win32-arm64@0.1.2':
+    resolution: {integrity: sha512-s0GcFGdbcKqg3hLWLYRpFOm8KQeizMJGHqtAKwrPzDyXwf7jKH5Dqr/dhz+OwDb4MKAZl/eZ0AK26yYQUe86Uw==}
+    cpu: [arm64]
+    os: [win32]
+    hasBin: true
+
+  '@xeet/cli-win32-x64@0.1.2':
+    resolution: {integrity: sha512-od9LTs7lgj7bpxOEPaGTx+XOXAmF/pJ9xxI/5gF3rUzczDsMcJRuy0ScMDYybi10DqJ9PPGmsCerpAARGujdeQ==}
+    cpu: [x64]
+    os: [win32]
+    hasBin: true
 
   baseline-browser-mapping@2.11.37:
     resolution: {integrity: sha512-QYph+vfurmaxhNwi9FprfmtkT5cx2Keg8FzZ0vnjO8ukscIybVyZGMFwdllKGlTI6qyU8ck43OM9UXh+IFJihQ==}
@@ -840,6 +897,24 @@ snapshots:
       '@vercel/cli-config': 0.3.8
       '@vercel/cli-exec': 1.0.1
       jose: 5.10.0
+
+  '@xeet/cli-darwin-arm64@0.1.2':
+    optional: true
+
+  '@xeet/cli-darwin-x64@0.1.2':
+    optional: true
+
+  '@xeet/cli-linux-arm64@0.1.2':
+    optional: true
+
+  '@xeet/cli-linux-x64@0.1.2':
+    optional: true
+
+  '@xeet/cli-win32-arm64@0.1.2':
+    optional: true
+
+  '@xeet/cli-win32-x64@0.1.2':
+    optional: true
 
   baseline-browser-mapping@2.11.37: {}
 

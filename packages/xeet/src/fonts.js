@@ -116,13 +116,13 @@ export function createFontPacks({ manifest, read, hash, register, missingPacks }
     apply(name, bytes);
   }
 
-  /** Loads every pack a request needs and returns the names it loaded. */
+  /** Loads every pack a request needs in parallel and returns the names it loaded. */
   async function ensure(request) {
     if (typeof missingPacks !== "function") {
       throw new Error("xeet: this build has no missing_packs export; rebuild the wasm module");
     }
     const missing = JSON.parse(missingPacks(JSON.stringify(request)));
-    for (const name of missing) await load(name);
+    await Promise.all(missing.map((name) => load(name)));
     return missing;
   }
 
@@ -137,7 +137,7 @@ export function createFontPacks({ manifest, read, hash, register, missingPacks }
   }
 
   async function loadAll() {
-    for (const name of Object.keys(packs)) await load(name);
+    await Promise.all(Object.keys(packs).map((name) => load(name)));
   }
 
   function loadAllSync() {

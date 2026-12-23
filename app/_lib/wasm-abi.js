@@ -6,6 +6,50 @@ import { createFontPacks, sha256Hex } from "../../packages/xeet/src/fonts.js";
 
 export { createFontPacks, sha256Hex };
 
+/** Shallow-copies `post` without base64 image blobs for `missing_packs` and `explain`. */
+export function stripPostBytes(post) {
+  if (!post || typeof post !== "object") return post;
+  const out = { ...post };
+  if (out.author && typeof out.author === "object") {
+    const author = { ...out.author };
+    delete author.avatar;
+    if (author.affiliate && typeof author.affiliate === "object") {
+      const affiliate = { ...author.affiliate };
+      delete affiliate.badge;
+      author.affiliate = affiliate;
+    }
+    out.author = author;
+  }
+  if (Array.isArray(out.media)) {
+    out.media = out.media.map((m) => {
+      if (!m || typeof m !== "object") return m;
+      const item = { ...m };
+      delete item.data;
+      if (item.sourceAuthor && typeof item.sourceAuthor === "object") {
+        const src = { ...item.sourceAuthor };
+        delete src.avatar;
+        item.sourceAuthor = src;
+      }
+      return item;
+    });
+  }
+  if (out.links && typeof out.links === "object") {
+    const links = {};
+    for (const [k, v] of Object.entries(out.links)) {
+      if (v && typeof v === "object" && v.image && typeof v.image === "object") {
+        const image = { ...v.image };
+        delete image.data;
+        links[k] = { ...v, image };
+      } else {
+        links[k] = v;
+      }
+    }
+    out.links = links;
+  }
+  if (out.quote) out.quote = stripPostBytes(out.quote);
+  return out;
+}
+
 export const OP_EXPLAIN = 0;
 export const OP_RENDER = 1;
 export const OP_SHEET = 2;

@@ -67,7 +67,7 @@ const targets = new Targets({
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": "content-type, accept, x-playground-client",
+  "access-control-allow-headers": "content-type, accept, x-playground-client, x-x-api-key, authorization",
   "access-control-expose-headers": "x-playground-ms",
 };
 
@@ -385,11 +385,19 @@ async function handleApi(req, res, url, path) {
     res.on("close", () => {
       if (!res.writableEnded) controller.abort();
     });
+    const apiKey =
+      (typeof body.apiKey === "string" && body.apiKey.trim()) ||
+      (typeof req.headers["x-x-api-key"] === "string" && req.headers["x-x-api-key"].trim()) ||
+      (typeof req.headers.authorization === "string" && /^bearer\s+/i.test(req.headers.authorization)
+        ? req.headers.authorization.replace(/^bearer\s+/i, "").trim()
+        : "") ||
+      undefined;
     const result = await resolveInput(body.input, {
       media,
       offline,
       links,
       refresh,
+      apiKey,
       options: body.options,
       signal: controller.signal,
       validate: (post, options) => targets.explain({ post, options }),

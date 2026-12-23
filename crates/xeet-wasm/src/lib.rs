@@ -188,7 +188,7 @@ mod ffi {
             let clock = has_clock.then_some(&host);
             match xeet_resolve::resolve(&input, options, &host, lookup, cache, clock).await {
                 Ok(resolved) => Ok(JsValue::from(
-                    serde_json::to_string(&wire(&resolved))
+                    serde_json::to_string(&resolved)
                         .map_err(|error| serde_wasm_error(&error.to_string(), "internal", 500))?,
                 )),
                 Err(error) => Err(JsValue::from_str(&error.to_json().to_string())),
@@ -253,17 +253,6 @@ mod ffi {
             &JsValue::from_f64(status as f64),
         );
         object.into()
-    }
-
-    /// The wire shape: the same member names the CLI and the HTTP adapters use.
-    fn wire(resolved: &xeet_resolve::Resolved) -> serde_json::Value {
-        serde_json::json!({
-            "post": resolved.post,
-            "links": resolved.links,
-            "media": resolved.media,
-            "source": resolved.source,
-            "warnings": resolved.warnings,
-        })
     }
 }
 
@@ -417,19 +406,18 @@ fn handle(op: u32, json: &str) -> (u8, Vec<u8>, Vec<u8>) {
                 }
                 options.push(opt);
             }
-            let mut items: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::with_capacity(options.len());
-            for opt in &options {
-                let started = now_us();
-                match render::render_with(&post, opt, &limits) {
-                    Ok((png, report)) => {
-                        let took = now_us().saturating_sub(started).min(u64::from(u32::MAX)) as u32;
-                        let report = serde_json::to_vec(&report).unwrap_or_default();
-                        items.push((png, report, took));
-                    }
-                    Err(e) => return (1, e.to_json().to_string().into_bytes(), Vec::new()),
+            match render::render_many_timed_with(&post, &options, &limits, now_us) {
+                Ok(rendered) => {
+                    let items: Vec<(Vec<u8>, Vec<u8>, u32)> = rendered
+                        .into_iter()
+                        .map(|(png, report, took)| {
+                            (png, serde_json::to_vec(&report).unwrap_or_default(), took)
+                        })
+                        .collect();
+                    (0, batch_payload(&items), Vec::new())
                 }
+                Err(e) => (1, e.to_json().to_string().into_bytes(), Vec::new()),
             }
-            (0, batch_payload(&items), Vec::new())
         }
         OP_SHEET => {
             let themes = match req

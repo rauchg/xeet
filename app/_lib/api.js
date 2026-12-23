@@ -16,15 +16,16 @@ export class ApiError extends Error {
 
 const JSON_HEADERS = { "content-type": "application/json", accept: "application/json" };
 
-async function request(path, { method = "GET", body, signal, timeout = 15_000 } = {}) {
+async function request(path, { method = "GET", body, headers: extraHeaders, signal, timeout = 15_000 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), timeout);
   const relay = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", relay, { once: true });
   try {
+    const baseHeaders = body === undefined ? { accept: "application/json" } : JSON_HEADERS;
     const response = await fetch(path, {
       method,
-      headers: body === undefined ? { accept: "application/json" } : JSON_HEADERS,
+      headers: extraHeaders ? { ...baseHeaders, ...extraHeaders } : baseHeaders,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
       credentials: "same-origin",
@@ -89,13 +90,15 @@ function resolveEnvelope(data, input) {
   };
 }
 
-/** Text | x.com URL | Post JSON → a complete Post (internal playground CORS proxy). */
-export async function resolveInput(input, { media = true, width = 390, dpr = 2, signal } = {}) {
+/** Text | x.com URL | Post JSON → a complete Post (internal playground proxy). */
+export async function resolveInput(input, { media = true, width = 390, dpr = 2, apiKey, signal } = {}) {
+  const trimmedKey = typeof apiKey === "string" ? apiKey.trim() : "";
   const data = await firstRoute(["/_playground/resolve", "/api/resolve"], {
     method: "POST",
     body: { input, media, width, dpr },
+    headers: trimmedKey ? { "x-x-api-key": trimmedKey } : undefined,
     signal,
-    timeout: 9_000,
+    timeout: 12_000,
   });
   return resolveEnvelope(data, input);
 }

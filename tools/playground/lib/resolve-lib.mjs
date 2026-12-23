@@ -92,7 +92,9 @@ export async function resolveWithLibrary(input, options = {}) {
   const signal = options.signal;
   const media = options.media !== false;
   const maxLinks = options.links === false ? 0 : (options.maxLinks ?? 4);
+  const apiKey = String(options.apiKey ?? process.env.X_API_KEY ?? process.env.X_BEARER_TOKEN ?? "").trim();
   const wire = {
+    ...(apiKey ? { apiKey } : {}),
     media,
     width: options.width ?? 600,
     dpr: options.dpr ?? 2,
@@ -199,25 +201,25 @@ function withoutLinkBytes(links) {
  */
 async function writeMediaFiles(media) {
   const map = {};
-  const urls = Object.keys(media);
-  if (!urls.length) return map;
+  const entries = Object.entries(media).filter(([, asset]) => Boolean(asset?.data));
+  if (!entries.length) return map;
   await mkdir(MEDIA_DIR, { recursive: true });
-  for (const url of urls) {
-    const asset = media[url];
-    if (!asset?.data) continue;
-    const bytes = Buffer.from(asset.data, "base64");
-    const extension = extensionOf(bytes);
-    const file = join(MEDIA_DIR, `${SHA(url)}.${extension}`);
-    if (!existsSync(file)) await writeFile(file, bytes);
-    map[url] = {
-      file,
-      bytes: bytes.length,
-      width: asset.width,
-      height: asset.height,
-      variant: asset.variant,
-      role: asset.role,
-    };
-  }
+  await Promise.all(
+    entries.map(async ([url, asset]) => {
+      const bytes = Buffer.from(asset.data, "base64");
+      const extension = extensionOf(bytes);
+      const file = join(MEDIA_DIR, `${SHA(url)}.${extension}`);
+      if (!existsSync(file)) await writeFile(file, bytes);
+      map[url] = {
+        file,
+        bytes: bytes.length,
+        width: asset.width,
+        height: asset.height,
+        variant: asset.variant,
+        role: asset.role,
+      };
+    }),
+  );
   return map;
 }
 
@@ -300,10 +302,32 @@ function createHost({ signal, refresh }) {
           redirect: "manual",
           signal: controller.signal,
         });
-        const buffer = Buffer.from(await response.arrayBuffer());
-        const maxBytes = request.maxBytes ?? buffer.length;
-        const truncated = buffer.length > maxBytes;
-        const body = truncated ? buffer.subarray(0, maxBytes) : buffer;
+        const maxBytes = request.maxBytes ?? Infinity;
+        let truncated = false;
+        const chunks = [];
+        let total = 0;
+        if (response.body) {
+          const reader = response.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (total + value.byteLength > maxBytes) {
+              chunks.push(value.subarray(0, Math.max(0, maxBytes - total)));
+              total = maxBytes;
+              truncated = true;
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(value);
+            total += value.byteLength;
+          }
+        } else {
+          const whole = Buffer.from(await response.arrayBuffer());
+          truncated = whole.byteLength > maxBytes;
+          chunks.push(whole.subarray(0, Math.min(whole.byteLength, maxBytes)));
+          total = chunks[0].byteLength;
+        }
+        const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
         const headersOut = {};
         response.headers.forEach((value, name) => {
           headersOut[name.toLowerCase()] = value;

@@ -26,6 +26,154 @@
 
 use std::fmt;
 
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    /// Set inside outer parallel scopes (`render_many_with`, `sheet_with`,
+    /// `PostImages::for_lists`) so inner loops (`draw`, `box_down`,
+    /// `service_copy`) do not oversubscribe CPU threads.
+    static IN_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Number of worker threads to use for `work` independent units (each thread
+/// receiving at least `min_per_thread` units). Cached once so callers never
+/// repeat the `available_parallelism` syscall on hot paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn native_threads(work: usize, min_per_thread: usize) -> usize {
+    if min_per_thread == 0 || work < min_per_thread.saturating_mul(2) {
+        return 1;
+    }
+    if IN_PARALLEL.with(std::cell::Cell::get) {
+        return 1;
+    }
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cpus = *CPUS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .max(1)
+    });
+    cpus.min(work / min_per_thread).max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ParallelGuard(bool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ParallelGuard {
+    fn enter() -> Self {
+        Self(IN_PARALLEL.with(|cell| cell.replace(true)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ParallelGuard {
+    fn drop(&mut self) {
+        IN_PARALLEL.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Maps `items` across `threads` workers (including the calling thread) using a
+/// dynamic atomic work index so hybrid P+E cores and OS-preempted threads never
+/// stall the batch, returning outputs in exact input order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parallel_map<'a, T, R, F>(items: &'a [T], threads: usize, f: F) -> Vec<R>
+where
+    T: Sync + 'a,
+    R: Send,
+    F: Fn(&'a T) -> R + Sync,
+{
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let workers = threads.min(n).max(1);
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let _guard = ParallelGuard::enter();
+    let run_worker = || {
+        let _inner = ParallelGuard::enter();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            let val = f(&items[idx]);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+    slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("completed")
+        })
+        .collect()
+}
+
+/// Processes a mutable row-major buffer in dynamic work-stolen strips across
+/// `threads` workers (including the calling thread), using zero `unsafe`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parallel_rows_mut<F>(buf: &mut [u8], row_bytes: usize, threads: usize, f: F)
+where
+    F: Fn(usize, usize, &mut [u8]) + Sync,
+{
+    if row_bytes == 0 || buf.is_empty() {
+        return;
+    }
+    let total_rows = buf.len() / row_bytes;
+    let workers = threads.min(total_rows).max(1);
+    if workers <= 1 {
+        f(0, total_rows, buf);
+        return;
+    }
+    // Over-partition (3× workers) so faster P-cores grab more strips while
+    // keeping each strip large enough to amortize the single mutex pop.
+    let n_strips = (workers * 3).min(total_rows / 4).max(workers);
+    let strip_rows = total_rows.div_ceil(n_strips);
+    let strip_bytes = strip_rows * row_bytes;
+    let queue: std::sync::Mutex<std::vec::IntoIter<(usize, usize, &mut [u8])>> =
+        std::sync::Mutex::new(
+            buf.chunks_mut(strip_bytes)
+                .enumerate()
+                .map(|(i, band)| {
+                    let y0 = i * strip_rows;
+                    let count = band.len() / row_bytes;
+                    (y0, count, band)
+                })
+                .collect::<Vec<_>>()
+                .into_iter(),
+        );
+    let _guard = ParallelGuard::enter();
+    let run_worker = || {
+        let _inner = ParallelGuard::enter();
+        loop {
+            let item = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((y0, count, band)) = item else {
+                break;
+            };
+            f(y0, count, band);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+}
+
 use crate::color::Rgba;
 use crate::display;
 use crate::display::{DisplayList, ImageRef, Item, Radii, Rect, Shape};
@@ -317,27 +465,197 @@ pub fn render_many(
 }
 
 /// [`render_many`] with an explicit limit policy.
+///
+/// On native targets, planning, image decoding, and rasterization + PNG
+/// encoding across option sets all run in parallel while returning results in
+/// the exact input order (byte-identical to sequential/WASM execution).
 pub fn render_many_with(
     post: &Post,
     options: &[RenderOptions],
     limits: &Limits,
 ) -> Result<Vec<(Vec<u8>, model::Report)>, Error> {
+    render_many_timed_with(post, options, limits, || 0).map(|items| {
+        items
+            .into_iter()
+            .map(|(png, report, _)| (png, report))
+            .collect()
+    })
+}
+
+type PlannedItem<'a> = (&'a RenderOptions, DisplayList, model::Report, Budget);
+type TimedRender = (Vec<u8>, model::Report, u32);
+type SheetCell = (usize, usize, DisplayList, f32);
+
+/// [`render_many_with`] that also reports each item's elapsed microseconds
+/// using a caller-supplied monotonic clock (used by `xeet-wasm`'s
+/// `OP_RENDER_BATCH` so the batch shares one `PostImages` pass and avoids
+/// re-hashing base64 media on every layout).
+pub fn render_many_timed_with<C>(
+    post: &Post,
+    options: &[RenderOptions],
+    limits: &Limits,
+    now_us: C,
+) -> Result<Vec<(Vec<u8>, model::Report, u32)>, Error>
+where
+    C: Fn() -> u64 + Sync,
+{
+    if options.is_empty() {
+        return Ok(Vec::new());
+    }
     // Plan every option set before drawing any of them: a request that is over
     // a limit fails whole rather than after half a batch of work.
+    let planned_results: Vec<Result<PlannedItem<'_>, Error>> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = native_threads(options.len(), 1);
+            parallel_map(options, threads, |opts| {
+                plan(post, opts, limits).map(|(l, r, b)| (opts, l, r, b))
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            options
+                .iter()
+                .map(|opts| plan(post, opts, limits).map(|(l, r, b)| (opts, l, r, b)))
+                .collect()
+        }
+    };
     let mut planned = Vec::with_capacity(options.len());
-    for opts in options {
-        let (list, report, budget) = plan(post, opts, limits)?;
-        planned.push((opts, list, report, budget));
+    for item in planned_results {
+        planned.push(item?);
     }
+
     let images = PostImages::for_lists(post, limits, planned.iter().map(|(_, list, _, _)| list));
-    let mut out = Vec::with_capacity(planned.len());
-    for (opts, list, mut report, budget) in planned {
+    let render_one = |opts: &RenderOptions,
+                      list: DisplayList,
+                      mut report: model::Report,
+                      budget: Budget|
+     -> Result<TimedRender, Error> {
+        let started = now_us();
         let pixmap = rasterize_planned(&list, opts.dpr, &mut report, budget, &images, limits)?;
         let png = paint::encode_png(&pixmap);
         if png.is_empty() {
             return Err(Error::Stage("PNG encoding produced no bytes".to_string()));
         }
-        out.push((png, report));
+        let took = now_us().saturating_sub(started).min(u64::from(u32::MAX)) as u32;
+        Ok((png, report, took))
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cpus = native_threads(usize::MAX / 2, 1);
+        let n = planned.len();
+        if n > 1 && cpus > 1 {
+            // Sort indices by descending output pixel area so P-cores grab the
+            // largest layouts first on hybrid CPUs and never stall behind an E-core.
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| {
+                let area = |i: usize| {
+                    let (opts, list, _, _) = &planned[i];
+                    list.width * opts.dpr * list.height * opts.dpr
+                };
+                area(b).total_cmp(&area(a))
+            });
+            let mut indexed: Vec<Option<PlannedItem<'_>>> = planned.into_iter().map(Some).collect();
+            let ordered_items: Vec<(usize, PlannedItem<'_>)> = order
+                .into_iter()
+                .map(|i| (i, indexed[i].take().expect("unique")))
+                .collect();
+
+            if n >= cpus {
+                // Enough layouts to saturate every core independently.
+                let slots: Vec<std::sync::Mutex<Option<Result<TimedRender, Error>>>> =
+                    (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+                let queue = std::sync::Mutex::new(ordered_items.into_iter());
+                let _guard = ParallelGuard::enter();
+                let run_worker = || {
+                    let _inner = ParallelGuard::enter();
+                    loop {
+                        let item = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((idx, (opts, list, report, budget))) = item else {
+                            break;
+                        };
+                        let res = render_one(opts, list, report, budget);
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..cpus {
+                        scope.spawn(run_worker);
+                    }
+                    run_worker();
+                });
+                let mut out = Vec::with_capacity(n);
+                for slot in slots {
+                    out.push(
+                        slot.into_inner()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .expect("completed")?,
+                    );
+                }
+                return Ok(out);
+            }
+
+            // Fewer layouts than cores (e.g. a 6-layout playground batch on 10
+            // cores): rasterize all layouts in parallel first, then let each PNG
+            // encode across every core so no single slow core dominates tail latency.
+            type RasterSlot = Result<(paint::Pixmap, model::Report, u64), Error>;
+            let slots: Vec<std::sync::Mutex<Option<RasterSlot>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let queue = std::sync::Mutex::new(ordered_items.into_iter());
+            {
+                let _guard = ParallelGuard::enter();
+                let workers = cpus.min(n);
+                let run_worker = || {
+                    let _inner = ParallelGuard::enter();
+                    loop {
+                        let item = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((idx, (opts, list, mut report, budget))) = item else {
+                            break;
+                        };
+                        let started = now_us();
+                        let res = rasterize_planned(
+                            &list,
+                            opts.dpr,
+                            &mut report,
+                            budget,
+                            &images,
+                            limits,
+                        )
+                        .map(|pm| (pm, report, now_us().saturating_sub(started)));
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers {
+                        scope.spawn(run_worker);
+                    }
+                    run_worker();
+                });
+            }
+            let mut out = Vec::with_capacity(n);
+            for slot in slots {
+                let (pixmap, report, raster_us) = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("completed")?;
+                let started = now_us();
+                let png = paint::encode_png(&pixmap);
+                if png.is_empty() {
+                    return Err(Error::Stage("PNG encoding produced no bytes".to_string()));
+                }
+                let took = raster_us
+                    .saturating_add(now_us().saturating_sub(started))
+                    .min(u64::from(u32::MAX)) as u32;
+                out.push((png, report, took));
+            }
+            return Ok(out);
+        }
+    }
+
+    let mut out = Vec::with_capacity(planned.len());
+    for (opts, list, report, budget) in planned {
+        out.push(render_one(opts, list, report, budget)?);
     }
     Ok(out)
 }
@@ -373,25 +691,53 @@ pub fn sheet_with(
         )));
     }
 
-    // Plan every cell first, so the canvas can be sized from real heights.
-    let mut cells: Vec<(usize, usize, DisplayList, f32)> = Vec::new();
+    // Plan every cell first (in parallel on native), so the canvas can be sized
+    // from real heights while preserving deterministic error and cell ordering.
+    let specs: Vec<(usize, usize, f32, Theme)> = themes
+        .iter()
+        .enumerate()
+        .flat_map(|(row, &theme)| {
+            widths
+                .iter()
+                .enumerate()
+                .map(move |(col, &width)| (row, col, width, theme))
+        })
+        .collect();
+    let plan_cell = |row: usize, col: usize, width: f32, theme: Theme| {
+        let opts = RenderOptions {
+            surface: Surface::WebTimeline,
+            width,
+            theme,
+            dpr,
+            font_scale: 1.0,
+            expanded: false,
+        };
+        plan(post, &opts, limits).map(|(list, _, _)| (row, col, list, width))
+    };
+    let cell_results: Vec<Result<SheetCell, Error>> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = native_threads(specs.len(), 1);
+            parallel_map(&specs, threads, |&(row, col, width, theme)| {
+                plan_cell(row, col, width, theme)
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            specs
+                .into_iter()
+                .map(|(row, col, width, theme)| plan_cell(row, col, width, theme))
+                .collect()
+        }
+    };
+    let mut cells: Vec<(usize, usize, DisplayList, f32)> = Vec::with_capacity(cell_results.len());
     let mut col_w: Vec<f32> = widths.to_vec();
     let mut row_h: Vec<f32> = vec![0.0; themes.len()];
-    for (row, theme) in themes.iter().enumerate() {
-        for (col, width) in widths.iter().enumerate() {
-            let opts = RenderOptions {
-                surface: Surface::WebTimeline,
-                width: *width,
-                theme: *theme,
-                dpr,
-                font_scale: 1.0,
-                expanded: false,
-            };
-            let (list, _report, _) = plan(post, &opts, limits)?;
-            col_w[col] = col_w[col].max(list.width);
-            row_h[row] = row_h[row].max(list.height);
-            cells.push((row, col, list, *width));
-        }
+    for item in cell_results {
+        let (row, col, list, width) = item?;
+        col_w[col] = col_w[col].max(list.width);
+        row_h[row] = row_h[row].max(list.height);
+        cells.push((row, col, list, width));
     }
 
     const MARGIN: f32 = 16.0;
@@ -413,7 +759,15 @@ pub fn sheet_with(
     limits.check_output(canvas_w, canvas_h, dpr)?;
 
     let label_color = Rgba::rgb(0x53, 0x64, 0x71);
-    let mut out = DisplayList::new(canvas_w, canvas_h, Rgba::rgb(0xcf, 0xd3, 0xd8));
+    let sheet_bg = Rgba::rgb(0xcf, 0xd3, 0xd8);
+    let border_color = Rgba::rgb(0x8b, 0x98, 0xa4);
+    let is_int_px = |v: f32| {
+        let p = v * dpr;
+        p.is_finite() && (p - p.round()).abs() == 0.0
+    };
+    let mut placements: Vec<(f32, f32, usize)> = Vec::with_capacity(cells.len());
+    let mut can_split_cells = is_int_px(BORDER);
+    let mut out = DisplayList::new(canvas_w, canvas_h, sheet_bg);
     let mut y = MARGIN;
     for (row, theme) in themes.iter().enumerate() {
         let mut x = MARGIN;
@@ -435,35 +789,131 @@ pub fn sheet_with(
             );
             out.push_text(&block, x, y);
 
-            // The cell's own background, then its items, translated into place.
             let top = y + LABEL_H;
-            if let Some((_, _, list, _)) = cells.iter().find(|(r, c, _, _)| *r == row && *c == col)
-            {
-                let frame_rect = Rect::new(x, top, list.width, list.height);
-                out.push(Item::Fill {
-                    shape: Shape::rect(frame_rect),
-                    color: list.background,
-                });
-                for item in &list.items {
-                    out.push(item_at(item, x, top));
-                }
-                out.push(Item::Stroke {
-                    shape: Shape {
-                        rect: frame_rect,
-                        radii: Radii::all(0.0),
-                        corner: display_corner(),
-                    },
-                    color: Rgba::rgb(0x8b, 0x98, 0xa4),
-                    width: BORDER,
-                });
+            if let Some(cell_idx) = cells.iter().position(|(r, c, _, _)| *r == row && *c == col) {
+                let list = &cells[cell_idx].2;
+                can_split_cells &= list.background.a == 255
+                    && is_int_px(x)
+                    && is_int_px(top)
+                    && is_int_px(list.width)
+                    && is_int_px(list.height);
+                placements.push((x, top, cell_idx));
             }
             x += col_w[col] + GAP;
         }
         y += row_h[row] + LABEL_H + GAP;
     }
 
-    let images = PostImages::for_list(post, limits, &out);
-    let pixmap = paint::rasterize(&out, dpr, &images);
+    let pixmap = if can_split_cells && placements.len() > 1 {
+        let images = PostImages::for_lists(post, limits, cells.iter().map(|(_, _, l, _)| l));
+        let rendered_cells: Vec<paint::Pixmap> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut order: Vec<usize> = (0..placements.len()).collect();
+                order.sort_by(|&a, &b| {
+                    let area = |i: usize| {
+                        let l = &cells[placements[i].2].2;
+                        l.width * l.height
+                    };
+                    area(b).total_cmp(&area(a))
+                });
+                let threads = native_threads(order.len(), 1);
+                let ordered = parallel_map(&order, threads, |&pi| {
+                    (
+                        pi,
+                        paint::rasterize(&cells[placements[pi].2].2, dpr, &images),
+                    )
+                });
+                let mut by_idx: Vec<Option<paint::Pixmap>> =
+                    (0..placements.len()).map(|_| None).collect();
+                for (pi, pm) in ordered {
+                    by_idx[pi] = Some(pm);
+                }
+                by_idx.into_iter().map(|p| p.expect("rendered")).collect()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                placements
+                    .iter()
+                    .map(|&(_, _, idx)| paint::rasterize(&cells[idx].2, dpr, &images))
+                    .collect()
+            }
+        };
+        struct EmptyImages;
+        impl paint::ImageSource for EmptyImages {
+            fn rgba(&self, _: &ImageRef) -> Option<paint::DecodedImage> {
+                None
+            }
+        }
+        let mut sheet_pm = paint::rasterize(&out, dpr, &EmptyImages);
+        let sw = sheet_pm.width as usize;
+        let sh = sheet_pm.height as usize;
+        let bw = (BORDER * dpr).round() as usize;
+        let bpx = [border_color.r, border_color.g, border_color.b, 255];
+        for ((x, top, _), cell_pm) in placements.iter().zip(rendered_cells.iter()) {
+            let dx = (x * dpr).round() as usize;
+            let dy = (top * dpr).round() as usize;
+            let cw = (cell_pm.width as usize).min(sw.saturating_sub(dx));
+            let ch = (cell_pm.height as usize).min(sh.saturating_sub(dy));
+            for r in 0..ch {
+                let s0 = r * cell_pm.width as usize * 4;
+                let d0 = ((dy + r) * sw + dx) * 4;
+                sheet_pm.rgba[d0..d0 + cw * 4].copy_from_slice(&cell_pm.rgba[s0..s0 + cw * 4]);
+            }
+            // Inset 1 CSS-px solid border matching `Item::Stroke` on an
+            // integer-aligned rectangle with `radii == 0`.
+            let bx = bw.min(cw);
+            let by = bw.min(ch);
+            for r in 0..by {
+                let top_off = ((dy + r) * sw + dx) * 4;
+                let bot_off = ((dy + ch - 1 - r) * sw + dx) * 4;
+                sheet_pm.rgba[top_off..top_off + cw * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(bpx);
+                sheet_pm.rgba[bot_off..bot_off + cw * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(bpx);
+            }
+            for r in by..ch.saturating_sub(by) {
+                let l_off = ((dy + r) * sw + dx) * 4;
+                let r_off = ((dy + r) * sw + dx + cw - bx) * 4;
+                sheet_pm.rgba[l_off..l_off + bx * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(bpx);
+                sheet_pm.rgba[r_off..r_off + bx * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(bpx);
+            }
+        }
+        sheet_pm
+    } else {
+        for &(x, top, cell_idx) in &placements {
+            let list = &cells[cell_idx].2;
+            let frame_rect = Rect::new(x, top, list.width, list.height);
+            out.push(Item::Fill {
+                shape: Shape::rect(frame_rect),
+                color: list.background,
+            });
+            for item in &list.items {
+                out.push(item_at(item, x, top));
+            }
+            out.push(Item::Stroke {
+                shape: Shape {
+                    rect: frame_rect,
+                    radii: Radii::all(0.0),
+                    corner: display_corner(),
+                },
+                color: border_color,
+                width: BORDER,
+            });
+        }
+        let images = PostImages::for_list(post, limits, &out);
+        paint::rasterize(&out, dpr, &images)
+    };
     let png = paint::encode_png(&pixmap);
     if png.is_empty() {
         return Err(Error::Stage("PNG encoding produced no bytes".to_string()));
@@ -678,7 +1128,6 @@ pub fn ruleset_id() -> String {
 /// per request even when it appears at four viewport widths.
 struct PostImages<'a> {
     post: &'a Post,
-    limits: &'a Limits,
     decoded: Vec<(ImageRef, std::sync::Arc<paint::PreparedImage>)>,
     notes: Vec<String>,
 }
@@ -708,10 +1157,10 @@ impl<'a> PostImages<'a> {
 
         let mut images = PostImages {
             post,
-            limits,
             decoded: Vec::new(),
             notes: Vec::new(),
         };
+        let mut refs: Vec<ImageRef> = Vec::new();
         for list in lists {
             let canvas = crate::display::Rect::new(0.0, 0.0, list.width, list.height);
             let mut clips: Vec<crate::display::Rect> = Vec::new();
@@ -732,15 +1181,101 @@ impl<'a> PostImages<'a> {
                         if !(clipped.w > 0.0 && clipped.h > 0.0) {
                             continue;
                         }
-                        if images.decoded.iter().any(|(r, _)| r == image) {
+                        if refs.iter().any(|r| r == image) {
                             continue;
                         }
-                        if let Some(decoded) = images.decode(image) {
-                            images.decoded.push((image.clone(), decoded));
-                        }
+                        refs.push(image.clone());
                     }
                     _ => {}
                 }
+            }
+        }
+        let tasks: Vec<(ImageRef, &'a str)> = refs
+            .into_iter()
+            .filter_map(|image| {
+                let payload = images.payload(&image)?;
+                Some((image, payload))
+            })
+            .collect();
+        // Parallelize hashing, cache lookup, and decoding across unique images,
+        // deduplicating repeated payloads within the same call.
+        let p_limits = paint_limits(limits);
+        let keys: Vec<ImageKey> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let total_bytes: usize = tasks.iter().map(|(_, p)| p.len()).sum();
+                let threads = native_threads(total_bytes, 64 * 1024).min(tasks.len().max(1));
+                parallel_map(&tasks, threads, |(_, payload)| {
+                    ImageKey::new(payload, p_limits)
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                tasks
+                    .iter()
+                    .map(|(_, payload)| ImageKey::new(payload, p_limits))
+                    .collect()
+            }
+        };
+        let mut unique_indices: Vec<usize> = Vec::with_capacity(tasks.len());
+        let mut task_to_unique: Vec<usize> = Vec::with_capacity(tasks.len());
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(pos) = unique_indices.iter().position(|&u| keys[u] == *key) {
+                task_to_unique.push(pos);
+            } else {
+                task_to_unique.push(unique_indices.len());
+                unique_indices.push(i);
+            }
+        }
+        let decode_unique = |&idx: &usize| {
+            let (image, payload) = &tasks[idx];
+            let key = keys[idx];
+            if let Some(hit) = image_cache_get(&key) {
+                return Ok(hit);
+            }
+            let what = PostImages::describe(image);
+            let bytes = match base64_decode(payload) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Err(format!(
+                        "{what} is not valid base64 ({e}); {}",
+                        PostImages::fallback_word(image)
+                    ));
+                }
+            };
+            if let Err(e) = limits.check_image_bytes(bytes.len(), &what) {
+                return Err(format!("{e}; {}", PostImages::fallback_word(image)));
+            }
+            match paint::decode_image_with_opacity(&bytes, &p_limits) {
+                Ok((img, opaque)) => {
+                    let prepared =
+                        std::sync::Arc::new(paint::PreparedImage::with_opacity(img, opaque));
+                    image_cache_put(key, prepared.clone());
+                    Ok(prepared)
+                }
+                Err(e) => Err(format!(
+                    "{what} could not be decoded ({e}); {}",
+                    PostImages::fallback_word(image)
+                )),
+            }
+        };
+        let unique_results: Vec<Result<std::sync::Arc<paint::PreparedImage>, String>> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let threads = native_threads(unique_indices.len(), 1);
+                parallel_map(&unique_indices, threads, decode_unique)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                unique_indices.iter().map(decode_unique).collect()
+            }
+        };
+        for ((image, _), u_pos) in tasks.into_iter().zip(task_to_unique) {
+            match &unique_results[u_pos] {
+                Ok(prepared) => images
+                    .decoded
+                    .push((image, std::sync::Arc::clone(prepared))),
+                Err(note) => images.notes.push(note.clone()),
             }
         }
         images
@@ -834,48 +1369,6 @@ impl<'a> PostImages<'a> {
             ImageRef::Quote(_) => "image".to_string(),
         };
         format!("{prefix}{what}")
-    }
-
-    fn decode(&mut self, image: &ImageRef) -> Option<std::sync::Arc<paint::PreparedImage>> {
-        let payload = self.payload(image)?;
-        let what = PostImages::describe(image);
-        let limits = paint_limits(self.limits);
-        // The cache is keyed by the payload bytes and the decode policy, so a
-        // second list — another viewport, another theme, another request in the
-        // process — reuses the decode, its premultiplied copy and its mip chain.
-        let key = ImageKey::new(payload, limits);
-        if let Some(hit) = image_cache_get(&key) {
-            return Some(hit);
-        }
-        let bytes = match base64_decode(payload) {
-            Ok(b) => b,
-            Err(e) => {
-                self.notes.push(format!(
-                    "{what} is not valid base64 ({e}); {}",
-                    PostImages::fallback_word(image)
-                ));
-                return None;
-            }
-        };
-        if let Err(e) = self.limits.check_image_bytes(bytes.len(), &what) {
-            self.notes
-                .push(format!("{e}; {}", PostImages::fallback_word(image)));
-            return None;
-        }
-        match paint::decode_image(&bytes, &limits) {
-            Ok(img) => {
-                let prepared = std::sync::Arc::new(paint::PreparedImage::new(img));
-                image_cache_put(key, prepared.clone());
-                Some(prepared)
-            }
-            Err(e) => {
-                self.notes.push(format!(
-                    "{what} could not be decoded ({e}); {}",
-                    PostImages::fallback_word(image)
-                ));
-                None
-            }
-        }
     }
 }
 
@@ -1008,21 +1501,45 @@ fn image_cache_put(key: ImageKey, image: std::sync::Arc<paint::PreparedImage>) {
     }
 }
 
-/// A 128-bit content hash, in two independently mixed 64-bit halves.
+/// A fast, deterministic 128-bit content hash using four independent 64-bit
+/// lanes (32 bytes/iter) to saturate memory bandwidth on multi-MB base64 blobs.
 fn hash128(bytes: &[u8]) -> (u64, u64) {
-    const PRIME_A: u64 = 0x9E37_79B9_7F4A_7C15;
-    const PRIME_B: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    let mut a = 0xCBF2_9CE4_8422_2325u64;
-    let mut b = 0x6A09_E667_F3BC_C909u64;
-    for chunk in bytes.chunks(8) {
-        let mut word = [0u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        let w = u64::from_le_bytes(word);
-        a = mix64(a ^ w).wrapping_add(PRIME_A);
-        b = mix64(b.rotate_left(17) ^ w.wrapping_mul(PRIME_B));
-    }
+    const K0: u64 = 0xA076_1D64_78BD_642F;
+    const K1: u64 = 0xE703_7ED1_A0B4_28DB;
+    const K2: u64 = 0x8EBC_6AF0_9C88_C6E3;
+    const K3: u64 = 0x5899_65CC_7537_4CC3;
     let len = bytes.len() as u64;
-    (mix64(a ^ len), mix64(b ^ len.rotate_left(32)))
+    let mut s0 = K0 ^ len;
+    let mut s1 = K1.wrapping_add(len);
+    let mut s2 = K2 ^ len.rotate_left(17);
+    let mut s3 = K3 ^ len.rotate_right(13);
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for c in blocks {
+        let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+        let w3 = u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+        s0 = (s0 ^ w0).wrapping_mul(K1);
+        s1 = (s1 ^ w1).wrapping_mul(K2);
+        s2 = (s2 ^ w2).wrapping_mul(K3);
+        s3 = (s3 ^ w3).wrapping_mul(K0);
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    for &chunk in words {
+        let w = u64::from_le_bytes(chunk);
+        s0 = (s0 ^ w).wrapping_mul(K2);
+        s1 = (s1.rotate_left(19) ^ w).wrapping_mul(K3);
+    }
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        let w = u64::from_le_bytes(word);
+        s2 = (s2 ^ w).wrapping_mul(K0);
+        s3 = (s3 ^ w.rotate_left(23)).wrapping_mul(K1);
+    }
+    let a = mix64(s0 ^ s2.rotate_left(29) ^ len);
+    let b = mix64(s1 ^ s3.rotate_left(37) ^ len.rotate_left(32));
+    (a, b)
 }
 
 fn mix64(mut x: u64) -> u64 {
@@ -1194,29 +1711,65 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         .and_then(|rest| rest.split_once(',').map(|(_, d)| d))
         .unwrap_or(s);
     let data = data.as_bytes();
-    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let groups = data.len() / 4;
+    let mut out = vec![0u8; groups * 3];
     let mut pos = 0usize;
-    // Four alphabet bytes are three output bytes, so a clean chunk needs no
-    // bit bookkeeping at all. Padding, whitespace, the tail and anything
-    // invalid stop the fast loop and hand the rest to the byte-at-a-time loop
-    // below, which owns the error messages and the offsets they quote.
-    while pos + 4 <= data.len() {
-        let v = [
-            B64[data[pos] as usize],
-            B64[data[pos + 1] as usize],
-            B64[data[pos + 2] as usize],
-            B64[data[pos + 3] as usize],
-        ];
-        if (v[0] | v[1] | v[2] | v[3]) >= 64 {
+    let mut out_pos = 0usize;
+    // Decode 16 clean alphabet bytes → 12 output bytes per iteration into the
+    // pre-sized slice without per-group capacity checks. Padding, whitespace,
+    // or invalid bytes break cleanly to the byte-at-a-time loop below.
+    let (in16, _) = data.as_chunks::<16>();
+    let (out12, _) = out.as_chunks_mut::<12>();
+    for (src, dst) in in16.iter().zip(out12.iter_mut()) {
+        let v0 = B64[src[0] as usize];
+        let v1 = B64[src[1] as usize];
+        let v2 = B64[src[2] as usize];
+        let v3 = B64[src[3] as usize];
+        let v4 = B64[src[4] as usize];
+        let v5 = B64[src[5] as usize];
+        let v6 = B64[src[6] as usize];
+        let v7 = B64[src[7] as usize];
+        let v8 = B64[src[8] as usize];
+        let v9 = B64[src[9] as usize];
+        let v10 = B64[src[10] as usize];
+        let v11 = B64[src[11] as usize];
+        let v12 = B64[src[12] as usize];
+        let v13 = B64[src[13] as usize];
+        let v14 = B64[src[14] as usize];
+        let v15 = B64[src[15] as usize];
+        if (v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7 | v8 | v9 | v10 | v11 | v12 | v13 | v14 | v15)
+            >= 64
+        {
             break;
         }
-        let n = (u32::from(v[0]) << 18)
-            | (u32::from(v[1]) << 12)
-            | (u32::from(v[2]) << 6)
-            | u32::from(v[3]);
-        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
-        pos += 4;
+        let n0 =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+        let n1 =
+            (u32::from(v4) << 18) | (u32::from(v5) << 12) | (u32::from(v6) << 6) | u32::from(v7);
+        let n2 =
+            (u32::from(v8) << 18) | (u32::from(v9) << 12) | (u32::from(v10) << 6) | u32::from(v11);
+        let n3 = (u32::from(v12) << 18)
+            | (u32::from(v13) << 12)
+            | (u32::from(v14) << 6)
+            | u32::from(v15);
+        *dst = [
+            (n0 >> 16) as u8,
+            (n0 >> 8) as u8,
+            n0 as u8,
+            (n1 >> 16) as u8,
+            (n1 >> 8) as u8,
+            n1 as u8,
+            (n2 >> 16) as u8,
+            (n2 >> 8) as u8,
+            n2 as u8,
+            (n3 >> 16) as u8,
+            (n3 >> 8) as u8,
+            n3 as u8,
+        ];
+        pos += 16;
+        out_pos += 12;
     }
+    out.truncate(out_pos);
     // A whole number of input groups leaves the bit accumulator empty, so the
     // slow loop starts from a clean state.
     let mut acc: u32 = 0;

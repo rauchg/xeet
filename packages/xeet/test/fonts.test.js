@@ -68,3 +68,36 @@ test("the sync loader uses the same checksum", () => {
   assert.deepEqual(packs.ensureSync({ post: {} }), ["demo"]);
   assert.deepEqual(registered, [["a.ttf", "alpha"]]);
 });
+
+test("ensure and loadAll fetch multiple missing packs in parallel", async () => {
+  const a = packOf({ "a.ttf": "alpha" });
+  const b = packOf({ "b.ttf": "bravo" });
+  const manifest = {
+    version: 1,
+    packs: { a: a.manifest.packs.demo, b: b.manifest.packs.demo },
+  };
+  let inFlight = 0;
+  let peak = 0;
+  const gates = [];
+  const packs = createFontPacks({
+    manifest,
+    read: (name) =>
+      new Promise((resolve) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        gates.push(() => {
+          inFlight -= 1;
+          resolve(name === "a" ? a.blob : b.blob);
+        });
+        if (gates.length === 2) {
+          for (const release of gates.splice(0)) release();
+        }
+      }),
+    hash,
+    register: () => {},
+    missingPacks: () => JSON.stringify(["a", "b"]),
+  });
+  const loaded = await packs.ensure({ post: {} });
+  assert.deepEqual(loaded, ["a", "b"]);
+  assert.equal(peak, 2, "expected both packs to load concurrently");
+});

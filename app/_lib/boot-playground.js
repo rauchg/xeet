@@ -252,12 +252,78 @@ export function bootPlayground() {
     return exact ? asset(exact) : null;
   }
 
+  const API_KEY_STORAGE = "xeet.xApiKey";
+  const btnApiKey = $("#btnApiKey");
+  const paneApiKey = $("#paneApiKey");
+  const inputApiKey = $("#xApiKey");
+  const btnApiKeyClear = $("#xApiKeyClear");
+
+  let xApiKey = "";
+  try {
+    xApiKey = (sessionStorage.getItem(API_KEY_STORAGE) ?? "").trim();
+  } catch {}
+  if (inputApiKey && xApiKey) inputApiKey.value = xApiKey;
+
+  function syncApiKeyButton() {
+    if (!btnApiKey) return;
+    btnApiKey.textContent = xApiKey ? "api key ✓" : "api key";
+  }
+  function setApiKeyPane(open) {
+    if (!paneApiKey || !btnApiKey) return;
+    paneApiKey.hidden = !open;
+    btnApiKey.setAttribute("aria-expanded", String(open));
+  }
+  function clearResolvedCache() {
+    for (const key of [...cache.keys()]) {
+      if (key.startsWith("input:")) cache.delete(key);
+    }
+  }
+  function updateApiKey(next) {
+    const trimmed = String(next ?? "").trim();
+    if (trimmed === xApiKey) return;
+    xApiKey = trimmed;
+    try {
+      if (xApiKey) sessionStorage.setItem(API_KEY_STORAGE, xApiKey);
+      else sessionStorage.removeItem(API_KEY_STORAGE);
+    } catch {}
+    syncApiKeyButton();
+    clearResolvedCache();
+    refresh();
+  }
+  const scheduleApiKey = debounce((val) => updateApiKey(val), 250);
+  btnApiKey?.addEventListener("click", () => {
+    const open = paneApiKey?.hidden ?? false;
+    setApiKeyPane(open);
+    if (open) inputApiKey?.focus();
+  });
+  inputApiKey?.addEventListener("input", () => scheduleApiKey(inputApiKey.value));
+  btnApiKeyClear?.addEventListener("click", () => {
+    if (inputApiKey) inputApiKey.value = "";
+    updateApiKey("");
+  });
+  syncApiKeyButton();
+
+  async function resolveLive(url) {
+    const key = `input:${url}`;
+    if (cache.has(key)) return cache.get(key);
+    try {
+      const value = await resolveInput(url, { media: true, dpr: 3, ...(xApiKey ? { apiKey: xApiKey } : {}) });
+      cache.set(key, value);
+      return value;
+    } catch (error) {
+      if (error?.code === "missing_api_key" || error?.code === "unauthorized") {
+        setApiKeyPane(true);
+      }
+      throw error;
+    }
+  }
+
   const composer = createComposer({
     input,
     getExample: () => HARD[index],
     resolveCached: (key) => {
       const url = key.startsWith("input:") ? key.slice(6) : key;
-      return cached(`input:${url}`, () => resolveInput(url, { media: true, dpr: 3 }));
+      return resolveLive(url);
     },
     lookupStaticAvatar,
     onChange: () => refresh(),
@@ -274,50 +340,55 @@ export function bootPlayground() {
   /** Builds the example's base Post before composer overrides are layered on top. */
   async function buildExampleBase(text) {
     const item = HARD[index];
-    const post = await ensureAuthorAndAvatars({ ...item.post, text, links: { ...item.post.links } }, lookupStaticAvatar);
-    if (item.assets?.affiliateBadge && post.author?.affiliate && !post.author.affiliate.badge) {
-      const badge = await asset(item.assets.affiliateBadge);
-      if (badge) post.author = { ...post.author, affiliate: { ...post.author.affiliate, badge } };
+    const base = { ...item.post, text, links: { ...item.post.links } };
+    const cardEntries = Object.entries(item.assets?.cards ?? {});
+    const [post, badge, quoteBadge, srcAva, cardData, mediaData, quoteMediaData] = await Promise.all([
+      ensureAuthorAndAvatars(base, lookupStaticAvatar),
+      item.assets?.affiliateBadge && base.author?.affiliate && !base.author.affiliate.badge
+        ? asset(item.assets.affiliateBadge)
+        : null,
+      item.assets?.quoteAffiliateBadge && base.quote?.author?.affiliate && !base.quote.author.affiliate.badge
+        ? asset(item.assets.quoteAffiliateBadge)
+        : null,
+      item.assets?.sourceAvatar && base.media?.[0]?.sourceAuthor && !base.media[0].sourceAuthor.avatar
+        ? asset(item.assets.sourceAvatar)
+        : null,
+      Promise.all(cardEntries.map(([, path]) => asset(path))),
+      item.assets?.media?.length && base.media?.length
+        ? Promise.all(item.assets.media.map((path) => (path ? asset(path) : null)))
+        : null,
+      item.assets?.quoteMedia?.length && base.quote?.media?.length
+        ? Promise.all(item.assets.quoteMedia.map((path) => (path ? asset(path) : null)))
+        : null,
+    ]);
+    if (badge && post.author?.affiliate && !post.author.affiliate.badge) {
+      post.author = { ...post.author, affiliate: { ...post.author.affiliate, badge } };
     }
-    if (item.assets?.quoteAffiliateBadge && post.quote?.author?.affiliate && !post.quote.author.affiliate.badge) {
-      const badge = await asset(item.assets.quoteAffiliateBadge);
-      if (badge) {
-        post.quote = {
-          ...post.quote,
-          author: { ...post.quote.author, affiliate: { ...post.quote.author.affiliate, badge } },
-        };
-      }
+    if (quoteBadge && post.quote?.author?.affiliate && !post.quote.author.affiliate.badge) {
+      post.quote = {
+        ...post.quote,
+        author: { ...post.quote.author, affiliate: { ...post.quote.author.affiliate, badge: quoteBadge } },
+      };
     }
-    if (item.assets?.sourceAvatar && post.media?.[0]?.sourceAuthor && !post.media[0].sourceAuthor.avatar) {
-      const srcAva = await asset(item.assets.sourceAvatar);
-      if (srcAva) {
-        post.media = post.media.map((m, i) =>
-          i === 0 ? { ...m, sourceAuthor: { ...m.sourceAuthor, avatar: srcAva } } : m,
-        );
-      }
-    }
-    for (const [url, path] of Object.entries(item.assets?.cards ?? {})) {
-      const data = await asset(path);
-      if (data && post.links[url]?.image) post.links[url] = { ...post.links[url], image: { ...post.links[url].image, data } };
-    }
-    if (item.assets?.media?.length && post.media?.length) {
-      post.media = await Promise.all(
-        post.media.map(async (m, i) => {
-          const path = item.assets.media[i];
-          const data = path ? await asset(path) : null;
-          return data ? { ...m, data } : m;
-        }),
+    if (srcAva && post.media?.[0]?.sourceAuthor && !post.media[0].sourceAuthor.avatar) {
+      post.media = post.media.map((m, i) =>
+        i === 0 ? { ...m, sourceAuthor: { ...m.sourceAuthor, avatar: srcAva } } : m,
       );
     }
-    if (item.assets?.quoteMedia?.length && post.quote?.media?.length) {
-      const media = await Promise.all(
-        post.quote.media.map(async (m, i) => {
-          const path = item.assets.quoteMedia[i];
-          const data = path ? await asset(path) : null;
-          return data ? { ...m, data } : m;
-        }),
-      );
-      post.quote = { ...post.quote, media };
+    cardEntries.forEach(([url], i) => {
+      const data = cardData[i];
+      if (data && post.links[url]?.image) {
+        post.links[url] = { ...post.links[url], image: { ...post.links[url].image, data } };
+      }
+    });
+    if (mediaData && post.media?.length) {
+      post.media = post.media.map((m, i) => (mediaData[i] ? { ...m, data: mediaData[i] } : m));
+    }
+    if (quoteMediaData && post.quote?.media?.length) {
+      post.quote = {
+        ...post.quote,
+        media: post.quote.media.map((m, i) => (quoteMediaData[i] ? { ...m, data: quoteMediaData[i] } : m)),
+      };
     }
     return post;
   }

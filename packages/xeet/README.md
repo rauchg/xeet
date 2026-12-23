@@ -18,8 +18,11 @@ import { loadXeet } from "@xeet/core/node";
 
 const xeet = await loadXeet();
 
-// Resolve a live x.com URL (follows t.co links, cards, and media)
-const { post } = await xeet.resolve("https://x.com/jack/status/20", { media: true });
+// Resolve a live x.com URL via the official X API v2 (follows link cards and downloads media in parallel)
+const { post } = await xeet.resolve("https://x.com/jack/status/20", {
+  apiKey: process.env.X_API_KEY,
+  media: true,
+});
 
 // Render to PNG + structured layout report (synchronous, zero network I/O)
 const { png, report } = xeet.render(post, {

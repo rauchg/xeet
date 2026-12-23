@@ -10,17 +10,13 @@ description = "The default Fetch and Lookup for xeet-resolve on native: ureq and
 xeet-resolve = { path = "../xeet-resolve" }
 serde_json = "1"
 
-# `ureq` is the choice here, and the reasons are the constraints:
-#   - it is *blocking*, so it needs no runtime. `resolve`'s futures never yield
-#     against this host (each `fetch` does its I/O and returns a ready future),
-#     so a CLI (or a blocking HTTP handler) drives the whole resolution on the
-#     calling thread — no tokio, no executor, no thread pool to shut down.
+# `ureq` is paired with a tiny, lazily spawned std::thread worker pool and a
+# Condvar-backed `block_on`:
+#   - concurrent `Fetch` and `Lookup` futures run in parallel across up to 32
+#     worker threads while reusing pooled keep-alive TLS sockets — without
+#     pulling in tokio or hyper (~200 crates).
 #   - rustls with bundled webpki roots, so there is no OpenSSL and no system
 #     trust store to get wrong in a container.
-#   - small: it compiles in a few seconds, which matters because the CLI build
-#     is on the keystroke-adjacent path of the playground's `--stdio` server.
-# `reqwest` would drag in tokio and hyper (~200 crates) for one GET; `attohttpc`
-# and `minreq` are smaller but have no redirect-free response with headers this
-# precise. None of this is a dependency of `xeet-resolve` itself, so a wasm
-# build never sees it.
+#   - small and `#![forbid(unsafe_code)]`; `xeet-resolve` itself never depends
+#     on it, so the wasm build stays network-dependency-free.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

@@ -201,6 +201,8 @@ export interface Host {
 }
 
 export interface ResolveOptions {
+  /** Official X API v2 bearer token (`Authorization: Bearer <apiKey>`), required when resolving `x.com` status URLs, trailing quote links, or `/status/<id>/video|photo/<N>` attachments. */
+  apiKey?: string;
   /** Download and base64-inline image bytes (media, avatars, badges, card images). Default `false`. */
   media?: boolean;
   /** Viewport width & DPR used to pick X `srcset` variants (`small` / `medium` / `large`). Defaults `600` and `2`. */

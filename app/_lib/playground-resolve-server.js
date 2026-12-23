@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { domainToASCII } from "node:url";
-import { getCache } from "@vercel/functions";
+import { getCache, waitUntil } from "@vercel/functions";
 import { loadXeet } from "@xeet/core/node";
 import { whatwgHost } from "@xeet/core/resolve";
 import { checkBotId } from "botid/server";
@@ -30,18 +30,28 @@ let runtimePromise = null;
 function getRuntime() {
   if (!runtimePromise) {
     runtimePromise = loadXeet({ lazy: true }).then((xeet) => {
-      const host = whatwgHost({
+      const base = {
         fetch: (url, init) => fetch(mapUrl(url), init),
         lookup: async (hostName) => {
-          const mapped = parseHostMap().get(hostName.toLowerCase());
+          const mapped = getHostMap().get(hostName.toLowerCase());
           const target = mapped ? mapped.split(":")[0] : hostName;
           const ascii = domainToASCII(target) || target;
           return (await dnsLookup(ascii, { all: true, verbatim: true })).map((a) => a.address);
         },
+      };
+      const host = whatwgHost({
+        ...base,
         cacheGet: (key) => cacheGet(`xeet:host:${VERSION}:${key}`),
-        cacheSet: (key, value, storedAt) => cacheSet(`xeet:host:${VERSION}:${key}`, { value, storedAt }, HOST_TTL),
+        // Fire-and-forget via waitUntil so robots.txt, image, and link cache
+        // writes never add round trips to the resolve critical path.
+        cacheSet: (key, value, storedAt) => {
+          schedule(cacheSet(`xeet:host:${VERSION}:${key}`, { value, storedAt }, HOST_TTL));
+        },
       });
-      return { xeet, host };
+      // Used when a caller supplies their own X API key (e.g. an OAuth2 user
+      // token): never reads from or writes to the shared Runtime Cache.
+      const uncachedHost = whatwgHost(base);
+      return { xeet, host, uncachedHost };
     });
   }
   return runtimePromise;
@@ -51,8 +61,17 @@ const RESPONSE_TTL = 10 * 60;
 /** Redirect chains and link cards change rarely. */
 const HOST_TTL = 60 * 60;
 /** Bump to invalidate every cached response after a resolver change. */
-const VERSION = "v2";
+const VERSION = "v3";
 const TAG = "xeet-resolve";
+
+function schedule(promise) {
+  const safe = Promise.resolve(promise).catch(() => {});
+  try {
+    waitUntil(safe);
+  } catch {
+    // Local Node runs and unit tests have no Vercel request context.
+  }
+}
 
 // ----------------------------------------------------------------- caching
 
@@ -99,17 +118,23 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 // -------------------------------------------------------------- the host
 
 // Test seams: point hostnames at a local fixture server.
-function parseHostMap() {
+let cachedHostMapRaw = null;
+let cachedHostMap = new Map();
+function getHostMap() {
+  const raw = process.env.XEET_LINKS_HOST_MAP ?? "";
+  if (raw === cachedHostMapRaw) return cachedHostMap;
   const map = new Map();
-  for (const pair of (process.env.XEET_LINKS_HOST_MAP ?? "").split(",")) {
+  for (const pair of raw.split(",")) {
     const [from, to] = pair.split("=").map((s) => s?.trim());
     if (from && to) map.set(from.toLowerCase(), to);
   }
+  cachedHostMapRaw = raw;
+  cachedHostMap = map;
   return map;
 }
 
 function mapUrl(raw) {
-  const map = parseHostMap();
+  const map = getHostMap();
   if (!map.size) return raw;
   const u = new URL(raw);
   const to = map.get(u.hostname.toLowerCase());
@@ -124,6 +149,31 @@ function mapUrl(raw) {
 function allowHosts() {
   const raw = process.env.XEET_LINKS_ALLOW_PRIVATE ?? "";
   return raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+}
+
+function callerApiKey(request, body) {
+  const fromBody = typeof body?.apiKey === "string" ? body.apiKey.trim() : "";
+  if (fromBody) return fromBody;
+  const fromHeader = (request.headers.get("x-x-api-key") ?? "").trim();
+  if (fromHeader) return fromHeader;
+  const auth = (request.headers.get("authorization") ?? "").trim();
+  if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, "").trim() || "";
+  return "";
+}
+
+/** Drops duplicate base64 card-image bytes from detail entries (already in `post.links`). */
+function withoutLinkBytes(links) {
+  if (!links || typeof links !== "object") return {};
+  const out = {};
+  for (const [url, entry] of Object.entries(links)) {
+    if (entry?.image && typeof entry.image === "object" && "data" in entry.image) {
+      const { data: _drop, ...image } = entry.image;
+      out[url] = { ...entry, image };
+    } else {
+      out[url] = entry;
+    }
+  }
+  return out;
 }
 
 // ------------------------------------------------------------- responses
@@ -188,14 +238,23 @@ class Timings {
  * Serves `key` from the cache, or computes it, caches a success and returns it.
  * The lookup starts at once, in parallel with BotID; `allowed` gates the answer.
  */
-async function cached(key, compute, allowed, t) {
+async function cached(key, compute, allowed, t, { bypass = false } = {}) {
+  if (bypass) {
+    // Overlap WASM warm-up with BotID validation when bypassing the shared cache.
+    if (!runtimePromise) getRuntime().catch(() => {});
+    const verdict = await allowed;
+    if (verdict.denied) return verdict.denied;
+    const { body, status = 200 } = await compute();
+    return json(body, status, { "x-xeet-cache": "bypass" });
+  }
   const lookup = t.time("cache", cacheGet(key));
+  if (!LOCAL.has(key) && !runtimePromise) getRuntime().catch(() => {});
   const verdict = await allowed;
   if (verdict.denied) return verdict.denied;
   const hit = await lookup;
   if (hit) return json(hit, 200, { "x-xeet-cache": "hit" });
   const { body, status = 200 } = await compute();
-  if (status === 200) cacheSet(key, body, RESPONSE_TTL); // not awaited: the answer does not wait for the write
+  if (status === 200) schedule(cacheSet(key, body, RESPONSE_TTL));
   return json(body, status, { "x-xeet-cache": "miss" });
 }
 
@@ -267,11 +326,28 @@ async function handle(request, allowed, t) {
     }
     const width = Number(body?.width) || 390;
     const dpr = Number(body?.dpr) || 2;
+    const userApiKey = callerApiKey(request, body);
+    const serverApiKey = (process.env.X_API_KEY ?? process.env.X_BEARER_TOKEN ?? "").trim();
+    const apiKey = userApiKey || serverApiKey || undefined;
+    const allow = allowHosts();
     return cached(`xeet:resolve:${VERSION}:${digest({ input, media, width, dpr })}`, async () => {
       try {
-        const { xeet, host } = await t.time("load", getRuntime());
+        const { xeet, host, uncachedHost } = await t.time("load", getRuntime());
         const started = performance.now();
-        const resolved = await t.time("resolve", xeet.resolve(input, { media, width, dpr }, host));
+        const resolved = await t.time(
+          "resolve",
+          xeet.resolve(
+            input,
+            {
+              media,
+              width,
+              dpr,
+              ...(apiKey ? { apiKey } : {}),
+              ...(allow ? { allowHosts: allow } : {}),
+            },
+            userApiKey ? uncachedHost : host,
+          ),
+        );
         // Keep all 20 carousel items (including narrow-strip panoramas like
         // @ciguleva where 16+ slides are visible at 600 px), dropping trailing
         // base64 bytes only if the combined media payload would approach
@@ -294,7 +370,7 @@ async function handle(request, allowed, t) {
           body: {
             kind,
             post: resolved.post,
-            links: resolved.links ?? {},
+            links: withoutLinkBytes(resolved.links),
             warnings: resolved.warnings ?? [],
             ms: Math.round((performance.now() - started) * 10) / 10,
           },
@@ -305,6 +381,6 @@ async function handle(request, allowed, t) {
           body: { code: e.code ?? "resolve_failed", message: e.message ?? "resolve failed" },
         };
       }
-    }, allowed, t);
+    }, allowed, t, { bypass: Boolean(userApiKey) });
   }
 }

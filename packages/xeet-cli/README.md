@@ -13,8 +13,8 @@ npm i -g @xeet/cli
 ## Usage
 
 ```sh
-# Resolve a live x.com URL and pipe directly into the renderer
-xeet resolve "https://x.com/jack/status/20" --media | xeet render - -o post.png
+# Resolve a live x.com URL via the official X API v2 (reads X_API_KEY / X_BEARER_TOKEN or --api-key) and pipe into the renderer
+X_API_KEY="$TOKEN" xeet resolve "https://x.com/jack/status/20" --media | xeet render - -o post.png
 
 # Render for iOS timeline (iPhone Duo 382pt @3x) or dark mode
 xeet render post.json --surface ios-timeline --width 382 --dpr 3 --theme dark -o duo.png

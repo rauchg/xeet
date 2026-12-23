@@ -197,7 +197,7 @@ pub fn usage_for(prog: &str) -> String {
 {prog} render <post.json|-> [options] [-o out.png]
 {prog} explain <post.json|-> [options]
 {prog} sheet <post.json|-> --widths 320,390,600 --themes light,dark [-o sheet.png]
-{prog} resolve <text|x.com post URL|post.json|-> [--media] [--width N] [--dpr N]
+{prog} resolve <text|x.com post URL|post.json|-> [--api-key KEY] [--media] [--width N] [--dpr N]
 
 Options for render and explain:
   --surface web-timeline|web-detail|ios-timeline|ios-detail
@@ -226,6 +226,8 @@ sheet:
   --surface web-timeline|web-detail
 
 resolve:
+  --api-key KEY                       X API v2 bearer token (default: $X_API_KEY or
+                                      $X_BEARER_TOKEN; required for x.com status URLs)
   --media                             inline image bytes (post media, avatars,
                                       badges, card images) as the renderer needs them
   --width N --dpr N                   the cell the variants are chosen for (600, 2)
@@ -233,6 +235,7 @@ resolve:
   --no-links                          skip the network entirely
   --now ISO                           reference UTC timestamp (default: wall clock)
   --cache DIR                         keep resolved links in DIR (none by default)
+  --refresh                           bypass --cache and fetch fresh results
   --compact                           one-line JSON (default: pretty)
   --quiet                             no warnings on stderr
 

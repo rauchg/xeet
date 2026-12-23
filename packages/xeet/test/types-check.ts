@@ -38,7 +38,11 @@ if (canExpand) {
 }
 
 const host = xeet.whatwgHost({ fetch, ...memoryCache() });
-const resolved: Resolved = await xeet.resolve("https://x.com/NASAGoddard/status/928356699043491842", { media: true }, host);
+const resolved: Resolved = await xeet.resolve(
+  "https://x.com/NASAGoddard/status/928356699043491842",
+  { media: true, apiKey: "bearer-token" },
+  host,
+);
 const linkCard: ResolvedLink = await xeet.resolveLinks("https://t.co/jO01BMGwXr", { media: false }, host);
 const firstAsset: MediaAsset | undefined = Object.values(resolved.media)[0];
 xeet.render(resolved.post, { width: 600 });

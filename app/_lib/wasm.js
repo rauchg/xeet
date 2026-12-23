@@ -37,6 +37,7 @@ import {
   XeetError,
   createFontPacks,
   sha256Hex,
+  stripPostBytes,
   unframe,
 } from "./wasm-abi.js";
 import { WASM_BYTES, WASM_DIR } from "../_generated/wasm-manifest.js";
@@ -154,13 +155,38 @@ async function fetchWasm(url) {
   return res;
 }
 
-/** Imports and instantiates the web build once. */
+let manifestPromise = null;
+function prefetchManifest() {
+  if (!manifestPromise) {
+    manifestPromise = fetch(`${FONT_BASE}/packs.json`)
+      .then((res) => {
+        if (!res.ok) {
+          throw new XeetError({
+            code: "fonts_failed",
+            message: `xeet: ${FONT_BASE}/packs.json returned ${res.status}`,
+          });
+        }
+        return res.json();
+      })
+      .catch((error) => {
+        manifestPromise = null;
+        throw error;
+      });
+  }
+  return manifestPromise;
+}
+
+/** Imports and instantiates the web build once (glue, wasm, and font manifest in parallel). */
 export function loadWasm() {
   if (!modulePromise) {
     modulePromise = (async () => {
-      const mod = await import(/* webpackIgnore: true */ GLUE_URL);
+      prefetchManifest();
+      const [mod, wasmRes] = await Promise.all([
+        import(/* webpackIgnore: true */ GLUE_URL),
+        fetchWasm(WASM_URL),
+      ]);
       if (typeof mod.default === "function") {
-        await mod.default({ module_or_path: fetchWasm(WASM_URL) });
+        await mod.default({ module_or_path: wasmRes });
       }
       // The core is usable now; start every pack in parallel while the page
       // settles, so a carousel slide never pays for emoji or CJK on demand.
@@ -184,14 +210,7 @@ let fontPacks = null;
 async function getFontPacks(mod) {
   if (!fontPacks) {
     fontPacks = (async () => {
-      const res = await fetch(`${FONT_BASE}/packs.json`);
-      if (!res.ok) {
-        throw new XeetError({
-          code: "fonts_failed",
-          message: `xeet: ${FONT_BASE}/packs.json returned ${res.status}`,
-        });
-      }
-      const manifest = await res.json();
+      const manifest = await prefetchManifest();
       return createFontPacks({
         manifest,
         read: async (name) => {
@@ -465,12 +484,13 @@ function dropWorker() {
  */
 async function renderSuiteLocally(post, mode, baseLayouts, dpr, { autoExpand = true, fontScale = 1 } = {}) {
   const mod = await loadWasm();
+  const light = stripPostBytes(post);
   // `layoutsFor` asks `hasShowMore`, which shapes the post: the packs have to
   // be in place before that, not just before the paint.
-  await ensureFonts(mod, { post });
+  await ensureFonts(mod, { post: light });
   rendererReady = true;
   notifySizedFromTiming();
-  const plan = layoutsFor(mod, post, baseLayouts, autoExpand, fontScale);
+  const plan = layoutsFor(mod, light, baseLayouts, autoExpand, fontScale);
   const results = plan.layouts.map((layout) => {
     const scale = layout.fontScale ?? fontScale ?? 1;
     const options = {

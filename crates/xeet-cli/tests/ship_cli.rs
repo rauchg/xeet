@@ -272,3 +272,23 @@ fn resolve_stamps_wall_clock_now_and_honors_explicit_now_flag() {
         Some("2026-11-17T12:00:00.000Z")
     );
 }
+
+#[test]
+fn resolve_x_url_requires_api_key() {
+    let out = Command::new(BIN)
+        .env_remove("X_API_KEY")
+        .env_remove("X_BEARER_TOKEN")
+        .args(["resolve", "https://x.com/jack/status/20", "--compact"])
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    let err: serde_json::Value =
+        serde_json::from_str(stderr(&out).trim()).expect("JSON error on stderr");
+    assert_eq!(err["code"].as_str(), Some("missing_api_key"));
+    assert_eq!(err["status"].as_u64(), Some(401));
+    assert!(stdout(&out).trim().is_empty());
+
+    let help = run(&["--help"]);
+    assert!(stdout(&help).contains("--api-key"));
+    assert!(stdout(&help).contains("X_API_KEY"));
+}
